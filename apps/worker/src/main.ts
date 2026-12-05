@@ -131,7 +131,7 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
   } catch (error) {
     stopLeaseHeartbeat();
     if ((error as { code?: string })?.code === 'EXTERNAL_SUBMIT_UNKNOWN') preserveComfyInputsForReconciliation = true;
-    if (!executionStarted) {
+    if (!executionStarted && !preserveComfyInputsForReconciliation) {
       try { await hooks.fail(ctx, error); }
       catch (failureError) { console.error(`[worker] could not record pre-submit failure for job ${job.jobId}, attempt ${job.attemptId}: ${failureError instanceof Error ? failureError.message : String(failureError)}`); }
     }

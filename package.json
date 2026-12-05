@@ -109,6 +109,8 @@
     "smoke:web-reference-selection": "node --import tsx scripts/smoke_image_edit_reference_selection.mjs",
     "smoke:layout-composition": "node --import tsx scripts/smoke_layout_composition.mjs",
     "smoke:workbench-image-edit-e2e": "node --import tsx scripts/smoke_workbench_image_edit_e2e.mjs",
+    "soak:worker-restart": "node scripts/soak_worker_restart.mjs",
+    "smoke:worker-restart": "node --import tsx scripts/smoke_workbench_image_edit_e2e.mjs --restart-after-submit",
     "smoke:local-planner": "node --import tsx scripts/smoke_local_planner.mjs",
     "smoke:director-sessions": "node --import tsx scripts/smoke_director_sessions.mjs",
     "smoke:cinematic": "node --import tsx scripts/smoke_cinematic_contract.mjs",
