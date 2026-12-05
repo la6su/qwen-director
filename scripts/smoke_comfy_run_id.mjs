@@ -143,6 +143,43 @@ try {
     await rm(root, { recursive: true, force: true });
   }
 
+  // Mode 6: successful poll with missing outputs property normalizes to empty map.
+  // The terminal history entry has completed=true but no outputs field.
+  // collect() must reuse the normalized empty map without re-reading /history.
+  calls = [];
+  let historyReadCount = 0;
+  globalThis.fetch = async (input, init) => {
+    const { pathname } = new URL(String(input));
+    const payload = init?.body ? JSON.parse(init.body) : {};
+    calls.push({ pathname, payload });
+    if (pathname === '/prompt') return Response.json({ prompt_id: backendRunId });
+    if (pathname.startsWith('/history/')) {
+      historyReadCount++;
+      // First read: running. Second read: completed with no outputs property.
+      if (historyReadCount === 1) {
+        return Response.json({ [backendRunId]: { status: { completed: false, status_str: 'running' } } });
+      }
+      // Terminal success but missing outputs — this is the boundary case.
+      return Response.json({ [backendRunId]: { status: { completed: true, status_str: 'success' } } });
+    }
+    if (pathname === '/system_stats') return Response.json({});
+    return Response.json({}, { status: 404 });
+  };
+  const adapter6 = new ComfyPromptExecutor('http://comfy.invalid', workflow, 5_000, 5);
+  adapter6.prepare = async () => {};
+  let committedManifest;
+  await execute(context, adapter6, {
+    async heartbeat() {},
+    async commit(_ctx, output) { committedManifest = output; },
+    async fail() { throw new Error('must not fail on successful completion'); },
+    async unknown() { throw new Error('must not route to unknown on successful completion'); },
+  });
+  // Verify collect did not re-read /history (only the two poll reads).
+  assert.equal(historyReadCount, 2, 'collect must reuse terminal outputs without re-reading /history');
+  assert.ok(committedManifest, 'successful completion must commit a manifest');
+  assert.equal(committedManifest.externalRunId, backendRunId, 'manifest must carry the backend run ID');
+  assert.deepEqual(committedManifest.outputs, [], 'missing outputs must normalize to an empty array');
+
   console.log('OK: ComfyUI run ID survives dropped history connections and unreadable bodies');
 } finally {
   globalThis.fetch = originalFetch;
