@@ -20,6 +20,7 @@
     "probe:backends": "node scripts/probe_backends.mjs",
     "smoke:api": "node --import tsx scripts/smoke_api.mjs",
     "smoke:memory-lifecycle": "node --import tsx scripts/smoke_memory_lifecycle.mjs",
+    "smoke:memory-worker-e2e": "node --import tsx scripts/smoke_memory_worker_e2e.mjs",
     "smoke:repository": "node --import tsx scripts/smoke_repository.mjs",
     "smoke:postgres": "node --import tsx scripts/smoke_postgres.mjs",
     "smoke:executors": "node --import tsx scripts/smoke_executors.mjs",
