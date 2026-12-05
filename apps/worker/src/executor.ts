@@ -15,8 +15,9 @@ export async function execute(ctx: AttemptContext, adapter: ExecutionAdapter, ho
   let receipt: Receipt | undefined;
   try {
     await adapter.prepare(ctx);
-    receipt = await adapter.submit(ctx);
     let sequence = 0;
+    await hooks.heartbeat(ctx, ++sequence);
+    receipt = await adapter.submit(ctx);
     while (true) {
       if (signal?.aborted) throw new Error('CANCELLED');
       await hooks.heartbeat(ctx, ++sequence);
@@ -26,13 +27,19 @@ export async function execute(ctx: AttemptContext, adapter: ExecutionAdapter, ho
     }
   } catch (error) {
     if ((error as Error).message === 'CANCELLED' && receipt && adapter.cancel) await adapter.cancel(receipt).catch(() => undefined);
-    if ((error as { code?: string })?.code === 'EXTERNAL_SUBMIT_UNKNOWN') {
-      // The backend may already be running the job under its own run ID; keep
-      // that ID with the unknown record so reconciliation can find the run.
-      const externalRunId = receipt?.externalRunId ?? (error as { externalRunId?: string }).externalRunId;
-      try { await hooks.unknown?.(ctx, error, externalRunId ? { externalRunId } : undefined); }
+    let failure = error;
+    if ((failure as { code?: string })?.code !== 'EXTERNAL_SUBMIT_UNKNOWN') {
+      try { await hooks.fail(ctx, failure); }
+      catch (reportError) {
+        if (!(reportError instanceof ExternalRunUnknownError)) throw reportError;
+        failure = reportError;
+      }
+    }
+    if ((failure as { code?: string })?.code === 'EXTERNAL_SUBMIT_UNKNOWN') {
+      const externalRunId = receipt?.externalRunId ?? (failure as { externalRunId?: string }).externalRunId;
+      try { await hooks.unknown?.(ctx, failure, externalRunId ? { externalRunId } : undefined); }
       catch (recordError) { console.error(`[worker] could not persist unknown submit state: ${recordError instanceof Error ? recordError.message : String(recordError)}`); }
-    } else await hooks.fail(ctx, error);
-    throw error;
+    }
+    throw failure;
   }
 }
