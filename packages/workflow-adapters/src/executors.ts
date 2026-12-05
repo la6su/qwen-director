@@ -173,7 +173,7 @@ export class ComfyPromptExecutor {
       observation.lastSampleAt = new Date(now).toISOString();
     } catch { /* resource telemetry is best-effort and never changes job outcome */ }
   }
-  async poll(receipt: {externalRunId:string; startedAt?:number; lastResourceSampleAt?:number; executionEvidence?: Record<string, unknown>}) {
+  async poll(receipt: {externalRunId:string; startedAt?:number; lastResourceSampleAt?:number; executionEvidence?: Record<string, unknown>; terminalOutputs?: Record<string, any>}) {
     const remaining = this.timeoutMs - (receipt.startedAt === undefined ? 0 : Date.now() - receipt.startedAt);
     if (remaining <= 0) throw new ComfyRunUnknownError('COMFY_TIMEOUT', receipt.externalRunId);
     let history: Record<string, any> | undefined;
@@ -191,14 +191,22 @@ export class ComfyPromptExecutor {
     if (status === 'error' || status === 'exception') return {state:'failed' as const, error:String(entry.status?.messages?.find((message:any)=>message?.[0] === 'execution_error')?.[1]?.exception_message ?? 'COMFY_EXECUTION_ERROR').slice(0,1000)};
     if (entry.status?.completed === false) { await this.sampleRuntimeMemory(receipt); await new Promise((resolve)=>setTimeout(resolve,this.pollMs)); return {state:'running' as const}; }
     await this.sampleRuntimeMemory(receipt, true);
+    // Retain the terminal outputs on the receipt so collect does not need to re-read /history.
+    if (entry.outputs) receipt.terminalOutputs = entry.outputs;
     return {state:'succeeded' as const};
   }
   async cancel(receipt: {externalRunId:string}) { await fetch(`${this.baseUrl}/interrupt`, { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({prompt_id:receipt.externalRunId}) }); }
-  async collect(receipt: {externalRunId:string; executionEvidence?: Record<string, unknown>}) {
-    const historyResponse = await fetch(`${this.baseUrl}/history/${encodeURIComponent(receipt.externalRunId)}`);
-    if (!historyResponse.ok) throw new Error(`COMFY_HISTORY_${historyResponse.status}`);
-    const history = await historyResponse.json() as Record<string, any>;
-    const outputs = history[receipt.externalRunId]?.outputs ?? {};
+  async collect(receipt: {externalRunId:string; executionEvidence?: Record<string, unknown>; terminalOutputs?: Record<string, any>}) {
+    let outputs: Record<string, any>;
+    if (receipt.terminalOutputs) {
+      // Reuse the successful history entry captured by poll; avoids a second /history read that can fail.
+      outputs = receipt.terminalOutputs;
+    } else {
+      const historyResponse = await fetch(`${this.baseUrl}/history/${encodeURIComponent(receipt.externalRunId)}`);
+      if (!historyResponse.ok) throw new Error(`COMFY_HISTORY_${historyResponse.status}`);
+      const history = await historyResponse.json() as Record<string, any>;
+      outputs = history[receipt.externalRunId]?.outputs ?? {};
+    }
     const hasH3Boundary = Object.values(this.workflow).some((node: any) => ['MiniMaxH3ReferenceToVideo','MiniMaxH3ImageToVideo'].includes(node?.class_type));
     const boundary = hasH3Boundary ? validateH3Workflow(this.workflow as any) : undefined;
     const outputNodeIds = new Set(Object.entries(this.workflow).filter(([, node]: [string, any]) => ['SaveImage', 'SaveImageAdvanced', 'SaveVideo', 'VHS_VideoCombine', 'SaveAudio'].includes(node?.class_type)).map(([id]) => id));
