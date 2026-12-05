@@ -1,13 +1,21 @@
 import './lib/test-database.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { schema, startImageBackend, startImageWorker, stopWorker } from './lib/qwen-image-worker-fixture.mjs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { schema, startImageBackend, startImageWorker, stopWorker } from './lib/qwen-image-worker-fixture.mjs';
 import pg from 'pg';
 import { canonicalJson } from '../apps/api/src/pg-jobs.ts';
 import { comfyReferenceUploadTarget } from '../packages/workflow-adapters/src/comfy-upload.ts';
+
+const restartAfterSubmit = process.argv.includes('--restart-after-submit');
+const naturalLease = process.argv.includes('--natural-lease');
+if (naturalLease && !restartAfterSubmit) throw new Error('--natural-lease requires --restart-after-submit');
+const expireAfterSubmit = process.argv.includes('--expire-after-submit');
+const slowUpload = process.argv.includes('--slow-upload');
+if (restartAfterSubmit && (expireAfterSubmit || slowUpload)) throw new Error('--restart-after-submit is incompatible with --expire-after-submit and --slow-upload');
 
 process.env.QWEN_STORAGE = 'postgres';
 process.env.QWEN_API_AUTOSTART = 'false';
@@ -18,13 +26,62 @@ const assetA = Buffer.from(`base-image-${randomUUID()}`);
 const assetB = Buffer.from(`reference-image-${randomUUID()}`);
 const outputBytes = Buffer.from(`qwen-edit-output-${randomUUID()}`);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const mock = await startImageBackend({ files: { 'edited.png': outputBytes } });
-const { uploads, url: comfyUrl } = mock;
+const mock = await startImageBackend({ files: { 'edited.png': outputBytes }, holdHistory: restartAfterSubmit });
+const comfyUrl = mock.url;
 process.env.COMFYUI_URL = comfyUrl;
+process.env.QWEN_LLAMA_URL = comfyUrl;
+delete process.env.QWEN_TLS_CERT_FILE;
+delete process.env.QWEN_TLS_KEY_FILE;
+delete process.env.QWEN_API_TOKEN;
 const { app } = await import('../apps/api/src/index.ts');
 const pool = new pg.Pool({ connectionString:process.env.DATABASE_URL });
-// Opt in to a real transfer longer than PostgreSQL's 60-second lease.
-const slowUpload = process.argv.includes('--slow-upload');
+const inputRoot = join(root, 'comfy-input');
+let inputMarker;
+let heartbeatRejected = false;
+let claimedAgain = false;
+let firstBootId;
+let firstProbeId;
+let replacementProbeId;
+let replacementClaimedEmpty = false;
+if (restartAfterSubmit) {
+  app.addHook('onResponse', async (request, reply) => {
+    if (request.body?.nodeId !== ids.node) return;
+    if (request.routeOptions.url === '/v1/nodes/register' && reply.statusCode === 200) {
+      const { bootId, comfyInventory } = request.body.capabilities;
+      const probeId = comfyInventory?.probeId;
+      if (!firstBootId) {
+        firstBootId = bootId;
+        firstProbeId = probeId;
+      } else if (bootId && bootId !== firstBootId && probeId && probeId !== firstProbeId) {
+        replacementProbeId = probeId;
+      }
+    }
+    if (request.routeOptions.url === '/v1/worker/claim' && reply.statusCode === 204 &&
+        replacementProbeId && request.body.comfyProbeId === replacementProbeId) replacementClaimedEmpty = true;
+  });
+}
+if (expireAfterSubmit) {
+  app.addHook('preHandler', async (request) => {
+    if (request.routeOptions.url !== '/v1/attempts/:attemptId/heartbeat' ||
+        !mock.submittedAttemptId || request.params.attemptId !== mock.submittedAttemptId || inputMarker) return;
+    const directory = join(inputRoot, 'qwendirector_refs', mock.submittedAttemptId);
+    await mkdir(directory, { recursive:true });
+    inputMarker = join(directory, 'fixture.txt');
+    await writeFile(inputMarker, 'submitted input');
+    const expired = await pool.query(
+      "update attempts set lease_expires_at = clock_timestamp() - interval '1 second' where id=$1 and job_id=$2 and node_id=$3",
+      [mock.submittedAttemptId, ids.job, ids.node],
+    );
+    assert.equal(expired.rowCount, 1);
+  });
+  // This worker issues its next claim only after the attempt's finally block.
+  app.addHook('onResponse', async (request, reply) => {
+    if (inputMarker && request.routeOptions.url === '/v1/attempts/:attemptId/heartbeat' &&
+        request.params.attemptId === mock.submittedAttemptId && reply.statusCode === 409) heartbeatRejected = true;
+    if (heartbeatRejected && request.routeOptions.url === '/v1/worker/claim' &&
+        request.body.nodeId === ids.node && reply.statusCode === 204) claimedAgain = true;
+  });
+}
 let delayedUploads = 0;
 if (slowUpload) {
   app.addHook('preHandler', async (request) => {
@@ -35,15 +92,21 @@ if (slowUpload) {
 }
 const apiUrl = await app.listen({ host:'127.0.0.1', port:0 });
 const ids = { project:randomUUID(), scene:randomUUID(), shot:randomUUID(), inputA:undefined, inputB:undefined, output:undefined, job:undefined, profile:`qwen-edit-e2e-${randomUUID()}`, node:randomUUID() };
-let worker;
+const workers = [];
 let workerLogs = '';
 
-async function waitFor(predicate, message, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+function startWorker(env) {
+  const child = startImageWorker(env, chunk => { workerLogs=(workerLogs+chunk.toString()).slice(-5000); });
+  workers.push(child);
+  return child;
+}
+
+async function waitFor(predicate, message, timeoutMs = 30000, pollMs = 50) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     const result = await predicate();
     if (result) return result;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   throw new Error(`${message}${workerLogs ? `\nworker: ${workerLogs.slice(-3000)}` : ''}`);
 }
@@ -149,14 +212,79 @@ try {
     const claimed = await app.inject({method:'POST',url:'/v1/worker/claim',payload:{nodeId:oldNode,comfyProbeId:probeId}});
     assert.equal(claimed.statusCode,204,claimed.body);
   } finally { await pool.query('delete from nodes where id=$1',[oldNode]); }
-  const workerEnv = { ...process.env, QWEN_API_BASE_URL:apiUrl, QWEN_NODE_ID:ids.node, QWEN_INSTANCE_ID:'qwen-edit-worker-e2e', QWEN_WORKER_POLL_MS:'20', QWEN_COMFY_POLL_MS:'10', QWEN_COMFY_TIMEOUT_MS:'10000', QWEN_ASSET_ROOT:root, QWEN_API_AUTOSTART:'false', COMFYUI_URL:comfyUrl };
-  worker = startImageWorker(workerEnv, chunk => { workerLogs = (workerLogs + chunk.toString()).slice(-5000); });
+  await mkdir(inputRoot);
+  const workerEnv = {
+    PATH:process.env.PATH, TMPDIR:root, QWEN_API_BASE_URL:apiUrl,
+    QWEN_NODE_ID:ids.node, QWEN_INSTANCE_ID:'qwen-edit-worker-e2e', QWEN_WORKER_POLL_MS:'20',
+    QWEN_COMFY_POLL_MS:'10', QWEN_COMFY_TIMEOUT_MS:'10000', QWEN_ASSET_ROOT:root,
+    QWEN_COMFY_INPUT_ROOT:inputRoot, QWEN_API_AUTOSTART:'false', COMFYUI_URL:comfyUrl, QWEN_LLAMA_URL:comfyUrl,
+  };
+  const worker = startWorker(workerEnv);
 
-  const finalState = await waitFor(async()=>{
-    const row=(await pool.query('select state from jobs where id=$1',[ids.job])).rows[0];
-    return ['succeeded','failed','cancelled'].includes(row?.state) ? row.state : undefined;
-  },'Qwen image-edit worker did not reach a terminal job state', slowUpload ? 95000 : 30000);
-  if (finalState !== 'succeeded') throw new Error(`QWEN_IMAGE_EDIT_E2E_${finalState}${workerLogs ? `\nworker: ${workerLogs}` : ''}`);
+  if (restartAfterSubmit) {
+    await waitFor(() => mock.heldHistoryResponse && !mock.heldHistoryResponse.destroyed, 'worker A did not poll the submitted backend run');
+    assert.ok(firstBootId);
+    assert.ok(firstProbeId);
+    assert.equal(mock.submissions.length, 1);
+    const exited = once(worker, 'exit');
+    assert.ok(worker.kill('SIGKILL'));
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+    mock.heldHistoryResponse.destroy();
+
+    if (naturalLease) {
+      const remainingLeaseMs = async () => {
+        const { rows } = await pool.query(`
+          select extract(epoch from (lease_expires_at - clock_timestamp()))::float8 * 1000 as remaining_ms
+          from attempts where id=$1 and job_id=$2 and node_id=$3 and state in ('leased','running')
+        `, [mock.submittedAttemptId, ids.job, ids.node]);
+        assert.equal(rows.length, 1, 'expected a live attempt belonging to worker A');
+        assert.ok(Number.isFinite(rows[0].remaining_ms));
+        return rows[0].remaining_ms;
+      };
+      const remaining = await remainingLeaseMs();
+      assert.ok(remaining > 30000, `expected over half of the 60s lease after SIGKILL, got ${remaining}ms`);
+      const early = await app.inject({ method:'POST', url:'/v1/admin/reconcile' });
+      assert.equal(early.statusCode, 200, early.body);
+      assert.ok(!early.json().attempts.includes(mock.submittedAttemptId), early.body);
+      await waitFor(async () => (await remainingLeaseMs()) < 0,
+        'worker A lease remained active for 90s after SIGKILL', 90000, 1000);
+    } else {
+      const expired = await pool.query(
+        "update attempts set lease_expires_at = clock_timestamp() - interval '1 second' where id=$1 and job_id=$2 and node_id=$3 and state in ('leased','running')",
+        [mock.submittedAttemptId, ids.job, ids.node],
+      );
+      assert.equal(expired.rowCount, 1);
+    }
+    const reconciled = await app.inject({ method:'POST', url:'/v1/admin/reconcile' });
+    assert.equal(reconciled.statusCode, 200, reconciled.body);
+    assert.ok(reconciled.json().attempts.includes(mock.submittedAttemptId), reconciled.body);
+    startWorker(workerEnv);
+    await waitFor(() => replacementClaimedEmpty, 'worker B did not register a new boot and receive an empty claim with its probe');
+    assert.equal(mock.outputRequests, 0);
+  } else if (expireAfterSubmit) {
+    await waitFor(() => claimedAgain, 'worker did not return to claim after lease loss');
+  }
+  if (expireAfterSubmit || restartAfterSubmit) {
+    const { rows } = await pool.query(`
+      select a.id, a.state, a.error_detail, j.state as job_state,
+        (select count(*)::int from attempt_manifests where attempt_id=a.id) as manifests
+      from attempts a join jobs j on j.id=a.job_id where j.id=$1
+    `, [ids.job]);
+    assert.equal(rows.length, 1);
+    const [attempt] = rows;
+    assert.equal(attempt.id, mock.submittedAttemptId);
+    assert.deepEqual([attempt.state, attempt.job_state, attempt.manifests], ['unknown', 'reconciling', 0]);
+    if (expireAfterSubmit) {
+      assert.match(attempt.error_detail, /externalRunId=mock-qwen-edit-run$/);
+      assert.equal(await readFile(inputMarker, 'utf8'), 'submitted input');
+    }
+  } else {
+    const finalState = await waitFor(async()=>{
+      const row=(await pool.query('select state from jobs where id=$1',[ids.job])).rows[0];
+      return ['succeeded','failed','cancelled'].includes(row?.state) ? row.state : undefined;
+    },'Qwen image-edit worker did not reach a terminal job state', slowUpload ? 95000 : 30000);
+    if (finalState !== 'succeeded') throw new Error(`QWEN_IMAGE_EDIT_E2E_${finalState}${workerLogs ? `\nworker: ${workerLogs}` : ''}`);
+  }
 
   const targetA = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputA, role:'picture', index:0, filename:'base.png' });
   const targetB = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputB, role:'layout', index:1, filename:'reference.png' });
@@ -167,9 +295,9 @@ try {
   assert.deepEqual(submittedWorkflow['7'].inputs.latent_image,['10',0]);
   assert.deepEqual(submittedWorkflow['10'].inputs.pixels,['2',0]);
   if (slowUpload) assert.equal(delayedUploads, 1);
-  assert.equal(uploads.length,2);
-  assert.ok(uploads.some((item)=>item.body.includes(assetA)),'worker uploads the selected base AssetVersion bytes');
-  assert.ok(uploads.some((item)=>item.body.includes(assetB)),'worker uploads the additional reference AssetVersion bytes');
+  assert.equal(mock.uploads.length,2);
+  assert.ok(mock.uploads.some((item)=>item.body.includes(assetA)),'worker uploads the selected base AssetVersion bytes');
+  assert.ok(mock.uploads.some((item)=>item.body.includes(assetB)),'worker uploads the additional reference AssetVersion bytes');
   assert.equal(submittedWorkflow['2'].inputs.image,`${targetA.subfolder}/${targetA.filename}`,'first selected image reaches the node wired to encoder image_1');
   assert.equal(submittedWorkflow['1'].inputs.image,`${targetB.subfolder}/${targetB.filename}`,'second selected image reaches the node wired to encoder image_2');
   assert.match(submittedWorkflow['3'].inputs.prompt,/Use Picture 1 as the base image to edit/);
@@ -178,20 +306,28 @@ try {
   assert.deepEqual(submittedWorkflow['3'].inputs['images.image_2'],['1',0]);
   assert.equal(submittedWorkflow['9'].inputs.filename_prefix,`qwendirector/${ids.job}`);
 
-  const result = await app.inject({ method:'GET', url:`/v1/jobs/${ids.job}/result` });
-  assert.equal(result.statusCode,200,result.body);
-  assert.deepEqual(result.json().manifest.executionEvidence.settings,{seed:42});
-  const output = result.json().manifest.outputs[0];
-  ids.output = output.assetVersionId;
-  assert.equal(output.mimeType,'image/png');
-  assert.equal(output.slot,'image');
-  assert.equal(output.provenance.outputNodeId,'9');
-  const stored = await app.inject({ method:'GET', url:`/v1/assets/${ids.output}` });
-  assert.equal(stored.statusCode,200);
-  assert.deepEqual(Buffer.from(stored.rawPayload),outputBytes);
-  console.log('OK: approved Qwen image-edit job → ordered AssetVersion injection → mocked ComfyUI → durable CAS image manifest');
+  if (restartAfterSubmit) {
+    // A crash before a durable receipt write leaves the backend-assigned ID unproven.
+    const leaseMode = naturalLease ? 'natural lease expiry' : 'forced lease expiry';
+    console.log(`OK: worker killed after submit; ${leaseMode}; replacement registered and claimed idle; one submit, one unknown attempt, job reconciling, zero manifests`);
+  } else if (expireAfterSubmit) {
+    console.log('OK: expired lease after one ComfyUI submit preserves the backend receipt and staged inputs through worker cleanup');
+  } else {
+    const result = await app.inject({ method:'GET', url:`/v1/jobs/${ids.job}/result` });
+    assert.equal(result.statusCode,200,result.body);
+    assert.deepEqual(result.json().manifest.executionEvidence.settings,{seed:42});
+    const output = result.json().manifest.outputs[0];
+    ids.output = output.assetVersionId;
+    assert.equal(output.mimeType,'image/png');
+    assert.equal(output.slot,'image');
+    assert.equal(output.provenance.outputNodeId,'9');
+    const stored = await app.inject({ method:'GET', url:`/v1/assets/${ids.output}` });
+    assert.equal(stored.statusCode,200);
+    assert.deepEqual(Buffer.from(stored.rawPayload),outputBytes);
+    console.log('OK: approved Qwen image-edit job → ordered AssetVersion injection → mocked ComfyUI → durable CAS image manifest');
+  }
 } finally {
-  if (worker) await stopWorker(worker);
+  await Promise.all(workers.map(stopWorker));
   if (ids.job) {
     await pool.query('delete from attempt_manifests where attempt_id in(select id from attempts where job_id=$1)',[ids.job]);
     await pool.query('delete from attempt_assets where attempt_id in(select id from attempts where job_id=$1)',[ids.job]);

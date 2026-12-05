@@ -60,12 +60,43 @@ export class PgAttemptRepository {
   }
 
   async heartbeat(attemptId: string, fencingToken: number, sequence: number) {
-    return this.pool.query(`update attempts set state='running', heartbeat_seq=$3, lease_expires_at=now()+(60 * interval '1 second') where id=$1 and fencing_token=$2 and state in ('leased','running') and heartbeat_seq < $3 returning id,job_id,state`, [attemptId, fencingToken, sequence]).then(r => { if (!r.rowCount) throw new Error('FENCING_REJECTED_OR_STALE_HEARTBEAT'); return r.rows[0]; });
+    // The deadline must be read from the locked row, even after a lock-only wait.
+    const result = await this.pool.query(`
+      WITH locked AS MATERIALIZED (
+        SELECT id, lease_expires_at
+        FROM attempts
+        WHERE id = $1
+          AND fencing_token = $2
+          AND state IN ('leased', 'running')
+          AND heartbeat_seq < $3
+        FOR UPDATE
+      )
+      UPDATE attempts AS a
+      SET state = 'running',
+          heartbeat_seq = $3,
+          lease_expires_at = clock_timestamp() + (60 * interval '1 second')
+      FROM locked
+      WHERE a.id = locked.id
+        AND locked.lease_expires_at > clock_timestamp()
+      RETURNING a.id, a.job_id, a.state
+    `, [attemptId, fencingToken, sequence]);
+    if (!result.rowCount) throw new Error('FENCING_REJECTED_OR_STALE_HEARTBEAT');
+    return result.rows[0];
   }
 
   async fail(attemptId: string, fencingToken: number, error: unknown) {
     const client = await this.pool.connect();
-    try { await client.query('BEGIN'); const row = (await client.query(`update attempts set state='failed',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, String(error).slice(0, 4000)])).rows[0]; if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE'); await client.query("update jobs set state=case when state='cancel_requested' then 'cancelled' else 'failed' end where id=$1", [row.job_id]); await client.query('COMMIT'); return { attemptId, jobId: row.job_id, state:'failed', error: String(error) }; } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+    try {
+      await client.query('BEGIN');
+      await client.query('select id from attempts where id=$1 for update', [attemptId]);
+      const row = (await client.query(`update attempts set state='failed',error_detail=$3,error_at=now()
+        where id=$1 and fencing_token=$2 and state in ('leased','running')
+          and lease_expires_at > clock_timestamp() returning job_id`, [attemptId, fencingToken, String(error).slice(0, 4000)])).rows[0];
+      if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
+      await client.query("update jobs set state=case when state='cancel_requested' then 'cancelled' else 'failed' end where id=$1", [row.job_id]);
+      await client.query('COMMIT');
+      return { attemptId, jobId: row.job_id, state:'failed', error: String(error) };
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
   }
 
   async routing(jobId: string) {
@@ -107,8 +138,14 @@ export class PgAttemptRepository {
       await client.query('BEGIN');
       // Keep the backend-issued run ID with the uncertain attempt so manual
       // reconciliation can find the actual run instead of guessing.
-      const detail = [String(error).slice(0, 4000), typeof externalRunId === 'string' && externalRunId.trim() ? `externalRunId=${externalRunId.trim()}` : ''].filter(Boolean).join(' ');
-      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, detail])).rows[0];
+      const runId = typeof externalRunId === 'string' ? externalRunId.trim() : '';
+      const detail = [String(error).slice(0, 4000), runId ? `externalRunId=${runId}` : ''].filter(Boolean).join(' ');
+      // Reconciliation can mark the attempt unknown before its worker reports
+      // the backend receipt. Fill that empty record once, under the same token.
+      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now()
+        where id=$1 and fencing_token=$2 and (state in ('leased','running')
+          or (state='unknown' and error_detail is null and $4::boolean)) returning job_id`,
+        [attemptId, fencingToken, detail, Boolean(runId)])).rows[0];
       if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
       await client.query("update jobs set state='reconciling' where id=$1", [row.job_id]);
       await client.query('COMMIT');

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, stat, unlink } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -55,6 +56,8 @@ export class FilesystemAssetStorage implements AssetStorage {
 
   async openRead(storageKey: StorageKey): Promise<ReadableStream<Uint8Array>> {
     const stream = createReadStream(this.absolute(storageKey));
+    // Surface open and first-read failures before the caller sends blob headers.
+    await once(stream, 'readable');
     return Readable.toWeb(stream) as ReadableStream<Uint8Array>;
   }
 }

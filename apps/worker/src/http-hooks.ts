@@ -11,6 +11,7 @@ export class HttpExecutionHooks implements ExecutionHooks {
   private url(ctx: AttemptContext) { return `${this.apiBaseUrl}/v1/attempts/${ctx.attemptId}`; }
   async heartbeat(ctx: AttemptContext, sequence: number) {
     const r = await fetch(`${this.url(ctx)}/heartbeat`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, sequence }) });
+    if (r.status === 409) throw new ExternalRunUnknownError('HEARTBEAT_FAILED_409');
     if (!r.ok) throw new Error(`HEARTBEAT_FAILED_${r.status}`);
     const state = (await r.json().catch(() => ({}))) as { state?: string };
     if (state.state === 'cancel_requested' || state.state === 'cancelled') throw new Error('CANCELLED');
@@ -69,7 +70,8 @@ export class HttpExecutionHooks implements ExecutionHooks {
     } catch { return false; }
   }
   async fail(ctx: AttemptContext, error: unknown) {
-    await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
+    const response = await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
+    if (response.status === 409) throw new ExternalRunUnknownError('FAILURE_REPORT_REJECTED_409');
   }
   async unknown(ctx: AttemptContext, error: unknown, receipt?: Receipt) {
     const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }) });
