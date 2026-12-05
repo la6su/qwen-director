@@ -489,7 +489,7 @@ app.post<{ Body: { nodeId?: string; comfyProbeId?: string } }>('/v1/worker/claim
     const comfyProbeId = typeof request.body?.comfyProbeId === 'string' && request.body.comfyProbeId.trim() ? request.body.comfyProbeId : undefined;
     const attempt = await (attempts as any).claimNext(nodeId, comfyProbeId);
     if (!attempt) return reply.code(204).send();
-    return { jobId: attempt.jobId, attemptId: attempt.id, fencingToken: Number(attempt.fencing_token), planHash: attempt.planHash, adapterId: attempt.adapterId, plan: attempt.plan, requiredCapabilities: attempt.requiredCapabilities };
+    return { jobId: attempt.jobId, attemptId: attempt.id, fencingToken: Number(attempt.fencing_token), planHash: attempt.planHash, approvedPlanHash: attempt.approvedPlanHash, adapterId: attempt.adapterId, plan: attempt.plan, requiredCapabilities: attempt.requiredCapabilities };
   }
   const job = [...jobs.values()].find((candidate) => candidate.state === 'queued');
   if (!job) return reply.code(204).send();

@@ -69,13 +69,16 @@ export class PgAttemptRepository {
       }
       const candidate = job.rows[0];
       jobId = candidate.id;
+      const approval = candidate.required_capabilities?.planIntegrityVersion === 1
+        ? (await client.query('select plan_hash from approvals where job_id=$1 order by approved_at desc, id desc limit 1', [jobId])).rows[0]
+        : undefined;
       const busy = await client.query(`select 1 from attempts where job_id=$1 and state in ('leased','running','unknown') for update`, [jobId]);
       if (busy.rowCount) throw new Error('RESOURCE_BUSY');
       const token = await client.query(`select coalesce(max(fencing_token),0)+1 as token from attempts where job_id=$1`, [jobId]);
       const attemptId = crypto.randomUUID();
       const result = await client.query(`insert into attempts(id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at) values($1,$2,$3,$4,$5,'leased',now()+($6 * interval '1 second')) returning id,fencing_token`, [attemptId, jobId, nodeId, token.rows[0].token, `${jobId}:${attemptId}`, leaseSeconds]);
       await client.query(`update jobs set state='leased' where id=$1`, [jobId]);
-      await client.query('COMMIT'); return { ...result.rows[0], jobId, planHash:candidate.plan_hash, adapterId:candidate.adapter_id, plan:candidate.plan_json, requiredCapabilities:candidate.required_capabilities, fencingToken:Number(result.rows[0].fencing_token) };
+      await client.query('COMMIT'); return { ...result.rows[0], jobId, planHash:candidate.plan_hash, approvedPlanHash:approval?.plan_hash, adapterId:candidate.adapter_id, plan:candidate.plan_json, requiredCapabilities:candidate.required_capabilities, fencingToken:Number(result.rows[0].fencing_token) };
     } catch (error) { await client.query('ROLLBACK'); if ((error as { code?: string }).code === '23505') throw new Error('RESOURCE_BUSY'); throw error; } finally { client.release(); }
   }
 
