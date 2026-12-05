@@ -1,4 +1,4 @@
-import type { AttemptContext, ExecutionHooks } from './executor.js';
+import type { AttemptContext, ExecutionHooks, Receipt } from './executor.js';
 
 /** API-backed hooks keep fencing enforcement in the coordinator. */
 export class HttpExecutionHooks implements ExecutionHooks {
@@ -35,8 +35,8 @@ export class HttpExecutionHooks implements ExecutionHooks {
   async fail(ctx: AttemptContext, error: unknown) {
     await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
   }
-  async unknown(ctx: AttemptContext, error: unknown) {
-    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error) }) });
+  async unknown(ctx: AttemptContext, error: unknown, receipt?: Receipt) {
+    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }) });
     if (!response.ok) throw new Error(`UNKNOWN_SUBMIT_RECORD_FAILED_${response.status}`);
   }
 }

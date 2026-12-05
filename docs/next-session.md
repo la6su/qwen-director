@@ -1,5 +1,13 @@
 # Контекст следующей сессии QwenDirector
 
+## 2026-12-05 — ComfyUI run ID при неопределённом исходе (issue #1)
+
+- `ComfyPromptExecutor.poll()` теперь при истечении deadline или недоступной/неполной истории выбрасывает `ComfyRunUnknownError` с backend-issued run ID вместо обычного `COMFY_TIMEOUT`. Ошибка несёт код `EXTERNAL_SUBMIT_UNKNOWN`, поэтому worker маршрутизирует её через `hooks.unknown`, а не `hooks.fail`.
+- Backend-issued run ID (`receipt.externalRunId`) пробрасывается по всей цепочке: executor → HTTP hooks → API `/v1/attempts/:id/unknown` → `PgAttemptRepository.markUnknown`, который сохраняет его в `error_detail` как `externalRunId=<id>`. Это позволяет ручной реконсиляции найти фактический run вместо угадывания.
+- Staged inputs (`qwendirector_refs/<attemptId>`) сохраняются при неопределённом исходе: `main.ts` пропускает `cleanupComfyAttemptInputs`, если ошибка имеет код `EXTERNAL_SUBMIT_UNKNOWN`.
+- Добавлен regression smoke `scripts/smoke_comfy_run_id.mjs` (npm script `smoke:comfy-run-id`, включён в `check:production`): покрывает sustained outage, single drop + recovery, unreadable body, confirmed error и retention staged inputs.
+- Проверено: `smoke_comfy_run_id`, `smoke_comfy_timeout`, `smoke_comfy_submit_reconcile`, `smoke_executors`, `smoke_comfy_input_cleanup`, `smoke_reconcile_resolve` (pg), fixtures `.git/issue-1-accept.mjs` и `.git/issue-1-staging.mjs`, `npx tsc --noEmit`. Все проходят.
+
 ## 2026-11-17 — LR-S02 ride keyframe отклонён
 
 - `LR-S02-RIDE-KF-02` (`d6693989-e04f-4bca-b58f-0695f565f102`) отклонён: голова крупнее правдоподобной пропорции, хват не показывает корректное управление bullhorn, а реальный ночной street reference был переосмыслен моделью вместо сохранения как фотоосновы. Не использовать его как storyboard frame/first frame и не отправлять в H3.
