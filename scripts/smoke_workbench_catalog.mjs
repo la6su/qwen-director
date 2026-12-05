@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { bindWorkbenchImages, digestWorkflow, prepareWorkbenchGraph, resolveWorkbenchImageBindings, validateWorkbenchGraph, validateWorkbenchRuntimeSchema, WORKBENCH_WORKFLOW_SPECS } from '@qwendirector/workflow-adapters/workbench-catalog';
 const graph = {
   '1': { class_type: 'LoadImage', inputs: {} },
@@ -43,10 +44,15 @@ const imageEditGraph = {
   '1': { class_type:'LoadImage', inputs:{ image:'base.png' } },
   '2': { class_type:'TextEncodeQwenImage21', inputs:{ resolution:0, 'images.image_1':['1',0] } },
   '3': { class_type:'EmptyLatentImage', inputs:{ width:1659, height:948, batch_size:1 } },
-  '4': { class_type:'ComfySwitchNode', inputs:{ switch:true, on_true:['3',0], on_false:['2',2] } },
+  '4': { class_type:'ComfySwitchNode', inputs:{ switch:true, on_true:['3',0], on_false:['base-latent',0] } },
+  'base-latent': { class_type:'VAEEncode', inputs:{pixels:['1',0],vae:['vae',0]} },
+  vae: { class_type:'VAELoader', inputs:{} },
   '5': { class_type:'KSampler', inputs:{ latent_image:['4',0] } },
   '6': { class_type:'SaveImageAdvanced', inputs:{ images:['5',0] } },
 };
+const emptyReferenceLatent = structuredClone(imageEditGraph);
+emptyReferenceLatent['4'].inputs.on_false = ['2',2];
+assert.throws(() => prepareWorkbenchGraph('image-edit', emptyReferenceLatent), /IMAGE_EDIT_BASE_VAE_LATENT_BRANCH_REQUIRED/);
 const preparedImageEdit = prepareWorkbenchGraph('image-edit', imageEditGraph);
 if (preparedImageEdit['4'].inputs.switch !== false || imageEditGraph['4'].inputs.switch !== true) throw new Error('image edit must select an immutable copy of the reference latent branch');
 validateWorkbenchGraph('image-edit', preparedImageEdit);
@@ -54,7 +60,9 @@ const reorderedImageEditGraph = {
   '1': { class_type:'LoadImage', inputs:{ image:'second.png' } },
   '2': { class_type:'LoadImage', inputs:{ image:'first.png' } },
   '3': { class_type:'TextEncodeQwenImage21', inputs:{ resolution:1024, 'images.image_1':['2',0], 'images.image_2':['1',0] } },
-  '4': { class_type:'KSampler', inputs:{ latent_image:['3',2] } },
+  'base-latent': { class_type:'VAEEncode', inputs:{pixels:['2',0],vae:['vae',0]} },
+  vae: { class_type:'VAELoader', inputs:{} },
+  '4': { class_type:'KSampler', inputs:{ latent_image:['base-latent',0] } },
   '5': { class_type:'SaveImageAdvanced', inputs:{ images:['4',0] } },
 };
 if (validateWorkbenchGraph('image-edit', reorderedImageEditGraph).imageNodeIds.join(',') !== '2,1') throw new Error('Qwen bindings must follow encoder image_N order, not node ID order');
