@@ -58,11 +58,14 @@ export class PgAttemptRepository {
     try { await client.query('BEGIN'); const row = (await client.query(`update attempts set state='failed',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, String(error).slice(0, 4000)])).rows[0]; if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE'); await client.query("update jobs set state=case when state='cancel_requested' then 'cancelled' else 'failed' end where id=$1", [row.job_id]); await client.query('COMMIT'); return { attemptId, jobId: row.job_id, state:'failed', error: String(error) }; } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
   }
 
-  async markUnknown(attemptId: string, fencingToken: number, error: unknown) {
+  async markUnknown(attemptId: string, fencingToken: number, error: unknown, externalRunId?: string) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, String(error).slice(0, 4000)])).rows[0];
+      // Keep the backend-issued run ID with the uncertain attempt so manual
+      // reconciliation can find the actual run instead of guessing.
+      const detail = [String(error).slice(0, 4000), typeof externalRunId === 'string' && externalRunId.trim() ? `externalRunId=${externalRunId.trim()}` : ''].filter(Boolean).join(' ');
+      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, detail])).rows[0];
       if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
       await client.query("update jobs set state='reconciling' where id=$1", [row.job_id]);
       await client.query('COMMIT');
