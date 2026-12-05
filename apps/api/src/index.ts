@@ -261,6 +261,23 @@ app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId', as
   return reply.send(stream);
 });
 app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId/lineage', async (request, reply) => { if (!('getAssetLineage' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); const lineage = await (attempts as any).getAssetLineage(request.params.assetVersionId); if (!lineage) return reply.code(404).send({code:'NOT_FOUND'}); return lineage; });
+app.post<{ Body: { logicalName: string; sha256: string; mimeType: string; actor: string } }>('/v1/assets/recover-cas', async (request, reply) => {
+  if (!('recoverCasAsset' in attempts)) return reply.code(501).send({ code:'ASSET_STORAGE_UNAVAILABLE' });
+  try {
+    const body = request.body ?? {};
+    const asset = await (attempts as any).recoverCasAsset(body.logicalName, body.sha256, body.mimeType, body.actor, assetStorage, maxOutputBytes);
+    return reply.code(201).send(asset);
+  } catch (error) {
+    const code = (error as Error).message;
+    const status = code === 'INVALID_INPUT' || code === 'ASSET_OUTPUT_TOO_LARGE' ? 400 :
+      code === 'ASSET_BLOB_MISSING' ? 404 : code === 'ASSET_BLOB_HASH_MISMATCH' ? 409 : 500;
+    if (status === 500) {
+      request.log.error({ err: error }, 'CAS recovery failed');
+      return reply.code(500).send({ code:'ASSET_RECOVERY_FAILED' });
+    }
+    return reply.code(status).send({ code });
+  }
+});
 app.post<{ Body: { logicalName:string; sha256:string; mimeType:string; contentBase64:string; actor:string; assetKind?:string; tags?:string[]; derivedFromAssetVersionIds?:string[] } }>('/v1/assets/import', async (request, reply) => { if (!('importAsset' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); try { const b=request.body; const bytes=Buffer.from(b.contentBase64 ?? '', 'base64'); const maxBytes=Number(process.env.QWEN_MAX_IMPORT_BYTES ?? 104857600); if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || bytes.length > maxBytes) throw new Error('ASSET_IMPORT_TOO_LARGE'); if (!b.logicalName || !b.sha256 || !b.mimeType || !b.actor || !bytes.length) throw new Error('INVALID_ASSET_IMPORT'); return reply.code(201).send(await (attempts as any).importAsset(b.logicalName,bytes,b.sha256,b.mimeType,b.actor,assetStorage,b.assetKind,b.tags,b.derivedFromAssetVersionIds)); } catch(e) { const code=(e as Error).message; return reply.code(code==='INVALID_ASSET_IMPORT'||code==='INVALID_ASSET_METADATA'||code==='LINEAGE_PARENT_NOT_FOUND'||code==='ASSET_IMPORT_TOO_LARGE'||code==='SHA256_MISMATCH'?400:500).send({code}); } });
 app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; idempotencyKey?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number } }>('/v1/director/jobs', async (request, reply) => {
   const body = request.body;
