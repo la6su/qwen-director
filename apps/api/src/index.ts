@@ -3,6 +3,7 @@ import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { canonicalJson } from './pg-jobs.js';
 import { readFileSync } from 'node:fs';
 import { createAttemptRepository, createNodeRepository, createAssetStorage } from './storage-factory.js';
+import { InMemoryAttemptRepository } from './repository.js';
 import { createH3WorkflowProfile, createH3RefModWorkflowProfile } from '@qwendirector/workflow-adapters/h3-profile';
 import { preflightH3Runtime, preflightH3RefModRuntime, validateH3Workflow, validateH3RefModWorkflow } from '@qwendirector/workflow-adapters/h3-workflow';
 import { buildPlannerContinuityContext, compileProjectDirectorTimeline, normalizeMontageShotMetadata, planBrief } from '@qwendirector/contracts/planner';
@@ -13,7 +14,7 @@ import { WORKBENCH_CONTRACTS } from '@qwendirector/workflow-adapters/workbenches
 import { convertComfyUiWorkflowToApi } from '@qwendirector/workflow-adapters/workflow-import';
 import { validateComfyApiWorkflowSchema } from '@qwendirector/workflow-adapters/comfy-schema';
 
-type State = 'awaiting_approval' | 'queued' | 'leased' | 'reconciling' | 'succeeded' | 'cancelled';
+type State = 'awaiting_approval' | 'queued' | 'leased' | 'running' | 'reconciling' | 'succeeded' | 'cancelled';
 type Job = { id: string; shotId: string; planHash: string; requestHash: string; state: State; createdAt: string; };
 const jobs = new Map<string, Job>();
 const byKey = new Map<string, Job>();
@@ -440,7 +441,8 @@ app.post<{ Body: { nodeId?: string; comfyProbeId?: string } }>('/v1/worker/claim
   const job = [...jobs.values()].find((candidate) => candidate.state === 'queued');
   if (!job) return reply.code(204).send();
   try {
-    const attempt = await attempts.claim(job.id, request.body?.nodeId ?? 'local');
+    const attempt = (attempts as InMemoryAttemptRepository).claim(job.id, request.body?.nodeId ?? 'local');
+    job.state = 'leased';
     return { jobId: job.id, attemptId: attempt.id, fencingToken: attempt.fencingToken, planHash: job.planHash };
   } catch (e) { return reply.code(409).send({ code: (e as Error).message }); }
 });
@@ -461,15 +463,36 @@ app.post<{ Params: { id: string }; Body: { planHash: string; actor: string; retr
     try { return await (attempts as any).jobs.approve(request.params.id, request.body?.planHash, request.body?.actor, request.body?.retryBudget ?? 0); }
     catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='APPROVAL_REQUIRED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); }
   }
-  const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.planHash !== request.body.planHash || !request.body.actor) return reply.code(409).send({ code: 'APPROVAL_REQUIRED' }); job.state = 'queued'; return { jobId: job.id, state: job.state };
+  const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state !== 'awaiting_approval') return reply.code(409).send({ code: 'INVALID_STATE' }); if (job.planHash !== request.body.planHash || !request.body.actor) return reply.code(409).send({ code: 'APPROVAL_REQUIRED' }); job.state = 'queued'; return { jobId: job.id, state: job.state };
 });
-app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
+app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state === 'succeeded' || job.state === 'reconciling') return reply.code(409).send({ code: 'INVALID_STATE' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
 app.post<{ Params: { id: string }; Body: { actor: string } }>('/v1/jobs/:id/retry', async (request, reply) => { if (!('jobs' in attempts) || !('retry' in (attempts as any).jobs)) return reply.code(501).send({code:'RETRY_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).jobs.retry(request.params.id, request.body?.actor); } catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='RETRY_BUDGET_EXHAUSTED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); } });
-app.post<{ Params: { id: string } }>('/v1/jobs/:id/claim', async (request, reply) => { const job = jobs.get(request.params.id); if (!job || job.state !== 'queued') return reply.code(409).send({ code: 'INVALID_STATE' }); try { const attempt = await attempts.claim(job.id); job.state = 'queued'; return { attemptId: attempt.id, fencingToken: attempt.fencingToken }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
-app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; sequence: number } }>('/v1/attempts/:attemptId/heartbeat', async (request, reply) => { try { const a = await attempts.heartbeat(request.params.attemptId, request.body.fencingToken, request.body.sequence); const job = await (attempts as any).jobs.get((a as any).job_id); return { attemptId: a.id, state: job?.state ?? a.state, sequence: a.heartbeat_seq }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
-app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; manifest?: unknown } }>('/v1/attempts/:attemptId/commit', async (request, reply) => { try { const a = await attempts.commit(request.params.attemptId, request.body.fencingToken, request.body.manifest ?? {}); const job = jobs.get(a.jobId); if (job) job.state = 'succeeded'; return { attemptId: a.id, state: a.state, manifest: request.body.manifest ?? {} }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
+app.post<{ Params: { id: string } }>('/v1/jobs/:id/claim', async (request, reply) => { const job = jobs.get(request.params.id); if (!job || job.state !== 'queued') return reply.code(409).send({ code: 'INVALID_STATE' }); try { const attempt = (attempts as InMemoryAttemptRepository).claim(job.id); job.state = 'leased'; return { attemptId: attempt.id, fencingToken: attempt.fencingToken }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
+app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; sequence: number } }>('/v1/attempts/:attemptId/heartbeat', async (request, reply) => { try { const a = await attempts.heartbeat(request.params.attemptId, request.body.fencingToken, request.body.sequence); const job = 'jobs' in attempts ? await (attempts as any).jobs.get((a as any).job_id) : jobs.get((a as any).jobId); if (attempts instanceof InMemoryAttemptRepository && job?.state === 'leased') job.state = 'running'; return { attemptId: a.id, state: job?.state ?? a.state, sequence: (a as any).heartbeat_seq ?? (a as any).heartbeatSeq }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
+app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; manifest?: unknown } }>('/v1/attempts/:attemptId/commit', async (request, reply) => { try {
+  if (attempts instanceof InMemoryAttemptRepository) {
+    const attempt = attempts.get(request.params.attemptId, request.body.fencingToken);
+    const job = jobs.get(attempt.jobId);
+    if (!job || !['leased', 'running'].includes(job.state)) throw new Error('INVALID_STATE');
+    const completed = attempts.commit(request.params.attemptId, request.body.fencingToken, request.body.manifest ?? {});
+    job.state = 'succeeded';
+    return { attemptId: completed.id, state: completed.state, manifest: request.body.manifest ?? {} };
+  }
+  const a = await attempts.commit(request.params.attemptId, request.body.fencingToken, request.body.manifest ?? {});
+  return { attemptId: a.id, state: a.state, manifest: request.body.manifest ?? {} };
+} catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
 app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; error?: unknown } }>('/v1/attempts/:attemptId/cancel', async (request, reply) => { if (!('fail' in attempts)) return reply.code(501).send({code:'ATTEMPT_FAILURE_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).fail(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'worker failure'); } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
-app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; error?: unknown; externalRunId?: string } }>('/v1/attempts/:attemptId/unknown', async (request, reply) => { if (!('markUnknown' in attempts)) return reply.code(501).send({code:'ATTEMPT_RECONCILE_STORAGE_UNAVAILABLE'}); try { const result = await (attempts as any).markUnknown(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'external submit outcome unknown', request.body.externalRunId); const job = jobs.get(result.jobId); if (job) job.state = 'reconciling'; return result; } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
+app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; error?: unknown; externalRunId?: string } }>('/v1/attempts/:attemptId/unknown', async (request, reply) => { if (!('markUnknown' in attempts)) return reply.code(501).send({code:'ATTEMPT_RECONCILE_STORAGE_UNAVAILABLE'}); try {
+  if (attempts instanceof InMemoryAttemptRepository) {
+    const attempt = attempts.get(request.params.attemptId, request.body.fencingToken);
+    const job = jobs.get(attempt.jobId);
+    if (!job || !['leased', 'running'].includes(job.state)) throw new Error('INVALID_STATE');
+    const result = attempts.markUnknown(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'external submit outcome unknown', request.body.externalRunId);
+    job.state = 'reconciling';
+    return result;
+  }
+  return await attempts.markUnknown(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'external submit outcome unknown', request.body.externalRunId);
+} catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
 app.post('/v1/admin/reconcile', async (_request, reply) => { if (!('reconcileExpired' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); return (attempts as any).reconcileExpired(); });
 app.post<{ Params: { attemptId: string }; Body: { decision: 'success'|'failed'; actor: string; manifest?: unknown } }>('/v1/attempts/:attemptId/reconcile', async (request, reply) => { if (!('resolveUnknown' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).resolveUnknown(request.params.attemptId,request.body.decision,request.body.actor,request.body.manifest ?? {}); } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
 app.get<{ Params: { attemptId: string } }>('/v1/attempts/:attemptId/manifest', async (request, reply) => {
