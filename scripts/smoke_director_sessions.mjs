@@ -12,7 +12,7 @@ const originalFetch = globalThis.fetch;
 const completionRequests = [];
 const continuityAudit = {
   status: 'review-required',
-  checks: Object.fromEntries(['shotScale','cameraAxis','screenDirection','actionPhase','focalCenter','lightingColorBridge','motionTempo'].map((id) => [id, { result: 'review', note: `Сверить ${id} с соседними шотами.` }])),
+  checks: Object.fromEntries(['shotScale','cameraAxis','screenDirection','actionPhase','focalCenter','lightingColorBridge','motionTempo','actionCausality'].map((id) => [id, { result: 'review', note: `Сверить ${id} с соседними шотами.` }])),
 };
 globalThis.fetch = async (url, init = {}) => {
   if (String(url).endsWith('/v1/models')) return new Response(JSON.stringify({ data: [{ id: 'qwen-smoke' }] }), { status: 200 });
@@ -110,17 +110,13 @@ try {
     project: 'planner-shot-context-smoke', scene: 'night studio', shot: 'Creator chooses a frame',
     projectId, sceneId, shotId: focusedShotId, idempotencyKey: `planner-receipt:${randomUUID()}`,
     ...focusedResult.sections,
-    plannerDecision: { decisionHash: focusedResult.decisionHash, sessionId: projectSessionId, continuityAudit: focusedResult.continuityAudit, provenance: focusedResult.provenance },
+    plannerDecision: {
+      decisionHash: focusedResult.decisionHash, sessionId: projectSessionId, continuityAudit: focusedResult.continuityAudit,
+      continuityContext: focusedResult.continuityContext, continuityContextHash: focusedResult.continuityContextHash,
+      provenance: focusedResult.provenance,
+    },
   };
-  const jobResponse = await fetch(`${base}/v1/director/jobs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(jobBody) });
-  const jobText = await jobResponse.text();
-  assert.equal(jobResponse.status, 201, jobText);
-  const jobResult = JSON.parse(jobText);
-  const persistedPlan = await pool.query('select plan_json from jobs where id=$1', [jobResult.jobId]);
-  assert.equal(persistedPlan.rows[0].plan_json.plannerDecision.decisionHash, focusedResult.decisionHash);
-  assert.deepEqual(persistedPlan.rows[0].plan_json.plannerDecision.continuityAudit, focusedResult.continuityAudit);
-  assert.deepEqual(persistedPlan.rows[0].plan_json.plannerDecision.provenance.toolsUsed, focusedResult.provenance.toolsUsed);
-
+  // Check tampered receipts before job creation updates the focused shot's prompt.
   const staleDecision = await fetch(`${base}/v1/director/jobs`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ ...jobBody, idempotencyKey: `planner-stale:${randomUUID()}`, prompt: `${jobBody.prompt} manually edited` }),
@@ -134,6 +130,15 @@ try {
   });
   assert.equal(forgedDecision.status, 400);
   assert.equal((await forgedDecision.json()).code, 'PLANNER_DECISION_NOT_IN_SESSION');
+
+  const jobResponse = await fetch(`${base}/v1/director/jobs`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(jobBody) });
+  const jobText = await jobResponse.text();
+  assert.equal(jobResponse.status, 201, jobText);
+  const jobResult = JSON.parse(jobText);
+  const persistedPlan = await pool.query('select plan_json from jobs where id=$1', [jobResult.jobId]);
+  assert.equal(persistedPlan.rows[0].plan_json.plannerDecision.decisionHash, focusedResult.decisionHash);
+  assert.deepEqual(persistedPlan.rows[0].plan_json.plannerDecision.continuityAudit, focusedResult.continuityAudit);
+  assert.deepEqual(persistedPlan.rows[0].plan_json.plannerDecision.provenance.toolsUsed, focusedResult.provenance.toolsUsed);
 
   const callsBeforeInvalidShot = completionRequests.length;
   const wrongProject = await fetch(`${base}/v1/planner/assist`, {

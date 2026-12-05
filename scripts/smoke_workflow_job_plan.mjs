@@ -2,6 +2,7 @@ import './lib/test-database.mjs';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { withH3VideoPath } from './lib/h3-workflow-fixture.mjs';
 
 process.env.QWEN_STORAGE = 'postgres';
@@ -9,6 +10,7 @@ process.env.QWEN_API_AUTOSTART = 'false';
 const { app } = await import('../apps/api/src/index.ts');
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const [projectId, sceneId, shotId, videoAssetId] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+const audioAssetId = randomUUID();
 const body = {
   project: 'workflow', scene: 'scene', shot: 'shot',
   prompt: 'A quiet room reveal', camera: 'slow dolly',
@@ -30,10 +32,12 @@ const eventPlan = {
 };
 
 try {
-  await pool.query(
-    "insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance,asset_kind,tags) values($1,$2,4,'video/mp4',$3,'{}','video','[]')",
-    [videoAssetId, videoAssetId.replaceAll('-', '').padEnd(64, '0').slice(0, 64), `smoke-video-${videoAssetId}`],
-  );
+  for (const [assetId, kind, mime] of [[videoAssetId, 'video', 'video/mp4'], [audioAssetId, 'audio', 'audio/wav']]) {
+    await pool.query(
+      "insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance,asset_kind,tags) values($1,$2,4,$3,$4,'{}',$5,'[]')",
+      [assetId, assetId.replaceAll('-', '').padEnd(64, '0'), mime, `smoke-${kind}-${assetId}`, kind],
+    );
+  }
   await pool.query('insert into projects(id,name) values($1,$2)', [projectId, 'workflow']);
   await pool.query('insert into scenes(id,project_id,title,position) values($1,$2,$3,1)', [sceneId, projectId, 'scene']);
   await pool.query('insert into shots(id,scene_id,title,position) values($1,$2,$3,1)', [shotId, sceneId, 'shot']);
@@ -89,6 +93,28 @@ try {
   assert.equal(invalidEventPlan.json().code, 'H3_EVENT_RANGE_GAP_OVERLAP_OR_TOO_SHORT');
   assert.equal((await pool.query("select count(*)::int as count from jobs where shot_id=$1 and idempotency_key='event-gap'", [shotId])).rows[0].count, 0);
   assert.equal(Number((await pool.query('select prompt_revision from shots where id=$1', [shotId])).rows[0].prompt_revision), 2);
+
+  const audioOnly = [{ assetVersionId: audioAssetId, filename: 'reference.wav', type: 'audio', role: 'audio' }];
+  const audioWorkflow = {
+    ...body.workflow,
+    '1': { ...body.workflow['1'], inputs: { 'ref_audios.ref_audio_0': ['4', 0] } },
+    '4': { class_type: 'LoadAudio', inputs: { audio: 'reference.wav' } },
+  };
+  const imageWorkflow = JSON.parse(await readFile(new URL('../workflows/qwen_image_2.1_text_to_image.api.json', import.meta.url), 'utf8'));
+  for (const [workflow, workflowReferenceBindings, expectedCode] of [
+    [audioWorkflow, { audioNodeIds: ['4'] }, 'H3_PROMPT_CONTRACT_INVALID:H3_REFERENCE_LABEL_UNBOUND'],
+    [imageWorkflow, { workbenchKind: 'image-generate' }, 'WORKBENCH_IMAGE_REFERENCES_REQUIRED'],
+  ]) {
+    const result = await app.inject({
+      method: 'POST', url: '/v1/director/jobs',
+      payload: {
+        ...body, projectId, sceneId, shotId, workflow, workflowReferenceBindings,
+        idempotencyKey: randomUUID(), action: 'Match the movement in Picture 1.', references: audioOnly,
+      },
+    });
+    assert.equal(result.statusCode, 400, result.body);
+    assert.equal(result.json().code, expectedCode);
+  }
 
   const unboundReference = await app.inject({
     method: 'POST', url: '/v1/director/jobs',
@@ -152,7 +178,7 @@ try {
   console.log('OK: durable H3 jobs snapshot compiled sound/music and preserve workflow bindings after later shot edits');
 } finally {
   await pool.query('delete from jobs where shot_id=$1', [shotId]);
-  await pool.query('delete from asset_versions where id=$1', [videoAssetId]);
+  await pool.query('delete from asset_versions where id=any($1::uuid[])', [[videoAssetId, audioAssetId]]);
   await pool.query('delete from shots where id=$1', [shotId]);
   await pool.query('delete from scenes where id=$1', [sceneId]);
   await pool.query('delete from projects where id=$1', [projectId]);

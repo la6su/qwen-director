@@ -16,7 +16,12 @@ let projectId;
 const graph = {
   '1': { class_type:'LoadImage', inputs:{ image:'base.png' } },
   '2': { class_type:'LoadImage', inputs:{ image:'reference.png' } },
-  '3': { class_type:'SaveImage', inputs:{} },
+  '3': { class_type:'SaveImage', inputs:{ images:['decode',0] } },
+  blend: { class_type:'ImageBlend', inputs:{ image1:['2',0], image2:['1',0], blend_mode:'normal', blend_factor:0.5 } },
+  vae: { class_type:'VAELoader', inputs:{ vae_name:'fixture.safetensors' } },
+  encode: { class_type:'VAEEncode', inputs:{ pixels:['blend',0], vae:['vae',0] } },
+  sampler: { class_type:'KSampler', inputs:{ latent_image:['encode',0] } },
+  decode: { class_type:'VAEDecode', inputs:{ samples:['sampler',0], vae:['vae',0] } },
 };
 
 try {
@@ -56,10 +61,13 @@ try {
   const legacyGraph = {
     load: { class_type:'LoadImage', inputs:{ image:'base.png' } },
     encoder: { class_type:'TextEncodeQwenImage21', inputs:{ 'images.image_1':['load',0], resolution:32 } },
-    sampler: { class_type:'KSampler', inputs:{ latent_image:['switch',0] } },
-    switch: { class_type:'ComfySwitchNode', inputs:{ switch:true, on_true:['empty',0], on_false:['encoder',2] } },
+    sampler: { class_type:'KSampler', inputs:{ latent_image:['switch',0], positive:['encoder',0], negative:['encoder',1] } },
+    switch: { class_type:'ComfySwitchNode', inputs:{ switch:true, on_true:['empty',0], on_false:['baseLatent',0] } },
     empty: { class_type:'EmptyLatentImage', inputs:{ width:64, height:64, batch_size:1 } },
-    save: { class_type:'SaveImageAdvanced', inputs:{} },
+    vae: { class_type:'VAELoader', inputs:{ vae_name:'fixture.safetensors' } },
+    baseLatent: { class_type:'VAEEncode', inputs:{ pixels:['load',0], vae:['vae',0] } },
+    decode: { class_type:'VAEDecode', inputs:{ samples:['sampler',0], vae:['vae',0] } },
+    save: { class_type:'SaveImageAdvanced', inputs:{ images:['decode',0] } },
     orphan: { class_type:'TextGenerate', inputs:{ prompt:'unused helper' } },
   };
   const legacySaved = await app.inject({ method:'POST', url:'/v1/workbenches/profiles', payload:{
@@ -71,10 +79,13 @@ try {
   const schema = {
     LoadImage: { input:{ required:{ image:['STRING'] } }, output:['IMAGE'] },
     TextEncodeQwenImage21: { input:{ required:{ images:['COMFY_AUTOGROW_V3',{ template:{ min:1,names:['image_1'],prefix:'image_',input:{required:{value:['IMAGE']}} } }], resolution:['INT'] } }, output:['CONDITIONING','CONDITIONING','LATENT'] },
-    KSampler: { input:{ required:{ latent_image:['LATENT'] } }, output:['LATENT'] },
+    KSampler: { input:{ required:{ latent_image:['LATENT'], positive:['CONDITIONING'], negative:['CONDITIONING'] } }, output:['LATENT'] },
     ComfySwitchNode: { input:{ required:{ switch:['BOOLEAN'],on_true:['LATENT'],on_false:['LATENT'] } }, output:['COMFY_MATCHTYPE_V3'] },
     EmptyLatentImage: { input:{ required:{ width:['INT'],height:['INT'],batch_size:['INT'] } }, output:['LATENT'] },
-    SaveImageAdvanced: { input:{ required:{} }, output:[] },
+    VAELoader: { input:{ required:{ vae_name:['STRING'] } }, output:['VAE'] },
+    VAEEncode: { input:{ required:{ pixels:['IMAGE'], vae:['VAE'] } }, output:['LATENT'] },
+    VAEDecode: { input:{ required:{ samples:['LATENT'], vae:['VAE'] } }, output:['IMAGE'] },
+    SaveImageAdvanced: { input:{ required:{ images:['IMAGE'] } }, output:[] },
     TextGenerate: { input:{ required:{ prompt:['STRING'] } }, output:['STRING'] },
   };
   const oldFetch = globalThis.fetch;
