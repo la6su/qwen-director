@@ -26,6 +26,12 @@ Operator Media Pool import использует `/v1/assets/import`: лимит 
 
 Для повторного запуска failed job использовать `POST /v1/jobs/:id/retry` с actor. Retry разрешён только в пределах `retry_budget` последнего approval, переводит job в `awaiting_approval` и всегда требует нового ручного approval; автоматического GPU-запуска endpoint не выполняет.
 
+## Текстовый worker в memory mode
+
+В `QWEN_STORAGE=memory` текстовое Director-задание получает снимок плана и может быть исполнено worker через локальный text backend. Результат и манифест доступны через API процесса. Все задания, попытки и байты результатов находятся в памяти API и пропадают при его перезапуске. Размер отдельного результата ограничен `QWEN_MAX_OUTPUT_BYTES`, общая квота накопленных результатов не задана.
+
+При отмене во время ответа модели worker не принимает результат после следующего heartbeat. Уже отправленный запрос к text backend остаётся активным до ответа или timeout. Для ComfyUI требуется PostgreSQL.
+
 ## Инвентаризация
 
 Для каждого узла заполнить: alias, cluster, VM/container/host, OS, GPU UUID/name/VRAM/driver, доступность GPU внутри worker environment, RAM, диск/free space, endpoint локального исполнителя, модели/digests, workflows/digests, владелец и разрешённое concurrency. Не помещать токены и приватные адреса в публичные отчёты.
