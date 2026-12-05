@@ -1,5 +1,7 @@
 # Музыкальная карта и предварительный cue sheet
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 **Master:** `references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI-EVERYWERE(1).MP3`  
 **Статус:** Audio Conform Candidate v1, принят как рабочая музыкальная разметка; **не** locked lyric spotting и **не** финальная DAW-сетка. Сюжетные функции ниже относились к сценарию `23-scenario-review-draft.md`, который пользователь отверг целиком; не переносить их в новый сценарий. Акустические окна и candidate markers можно использовать после подтверждения, что активный монтажный master остаётся этим файлом.  
 **Редакционная политика:** 2–4 секунды — ориентир для большинства планов, не жёсткая длительность: короткие перебивки и более длинные планы разрешены, когда работают музыкально и драматически. Кандидатные маркеры помогают выбирать склейки, но не диктуют сетку. Не резать на каждый удар автоматически.
@@ -8,9 +10,9 @@
 
 Оба файла — `references/audio/AI-EVERYWERE.mp3` и `references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI-EVERYWERE(1).MP3` — сейчас присутствуют и побайтно совпадают: SHA-256 `8192c5f66a3e18993459522842760ade7335dccdb97cab0d276aaa3d0976865d`, 2,508,223 bytes. `ffprobe` подтвердил MP3, 44,100 Hz, stereo, 156.760813 s, 128,002 bit/s. Hash совпадает с ранее импортированным master AssetVersion; файлы не изменялись в этой проверке.
 
-- Визуальная карта пользователя: [music-map.png](../../references/audio/music-map.png), 1690×889; показывает waveform/RMS, onset novelty и спектрограмму. Она помогает видеть плотность, но сама по себе не подтверждает слова или доли.
-- Аналитическая карта kit: [AI_EVERYWHERE_rhythm_dynamics_map.png](../../references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI_EVERYWHERE_rhythm_dynamics_map.png); RMS/LUFS proxy, низкочастотная энергия и кандидаты на переходы.
-- Полный исходный документ: [AI_EVERYWHERE_Codex_MUSIC_CUE_SHEET_v1.md](../../references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI_EVERYWHERE_Codex_MUSIC_CUE_SHEET_v1.md). Исходные CSV/JSON сохранены без изменений.
+- Визуальная карта пользователя: `references/audio/music-map.png`, 1690×889; показывает waveform/RMS, onset novelty и спектрограмму. Она помогает видеть плотность, но сама по себе не подтверждает слова или доли.
+- Аналитическая карта kit: `references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI_EVERYWHERE_rhythm_dynamics_map.png`; RMS/LUFS proxy, низкочастотная энергия и кандидаты на переходы.
+- Полный исходный документ: `references/audio/AI_EVERYWHERE_MUSIC_CONFORM_KIT_v1/AI_EVERYWHERE_Codex_MUSIC_CUE_SHEET_v1.md`. Исходные CSV/JSON сохранены без изменений.
 
 ## Темп и точность
 

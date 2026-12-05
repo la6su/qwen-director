@@ -1,5 +1,7 @@
 # MiniMax H3 Fun ControlNet Union 2.0 — matched A/B QC
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 Дата: 2026-11-17. Статус: локальная интеграция исполнена end-to-end; визуальная польза ограниченная, оба тестовых видео не выбраны для монтажа.
 
 ## Где именно ControlNet
@@ -35,8 +37,8 @@ Full-frame метрики (только дополнительный инстр�
 
 ## Контактные листы
 
-![11 одинаково расположенных кадров: source, baseline и ControlNet](controlnet-ab-samples.png)
+11 одинаково расположенных кадров: source, baseline и ControlNet (`docs/ai-everywhere-last-record/qc/controlnet-ab-samples.png`)
 
-![Крупный sync crop кадра 60: source, baseline и ControlNet](controlnet-ab-frame-060.png)
+Крупный sync crop кадра 60: source, baseline и ControlNet (`docs/ai-everywhere-last-record/qc/controlnet-ab-frame-060.png`)
 
-Полные contact sheets: [124 кадров ControlNet](controlnet-all-124-frames.png), [124 кадров baseline](controlnet-baseline-all-124-frames.png).
+Полные contact sheets: 124 кадров ControlNet (`docs/ai-everywhere-last-record/qc/controlnet-all-124-frames.png`), 124 кадров baseline (`docs/ai-everywhere-last-record/qc/controlnet-baseline-all-124-frames.png`).
