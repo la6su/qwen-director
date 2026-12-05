@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, isAbsolute, relative } from 'node:path';
 import { validateH3Workflow, validateH3RefModWorkflow, preflightH3Runtime, preflightH3RefModRuntime } from './h3-workflow.js';
+import type { ImageExecution } from './image-execution.js';
 import type { WorkbenchKind } from './workbenches.js';
 import { validateWorkbenchGraph, validateWorkbenchRuntimeSchema } from './workbench-catalog.js';
 
@@ -84,6 +85,8 @@ export class ComfyPromptExecutor {
     } catch { /* runtime evidence is additive; successful execution remains authoritative */ }
     const graphHash = (graph: unknown) => createHash('sha256').update(canonicalJson(graph)).digest('hex');
     const plan = ctx.plan ?? {};
+    const snapshot = plan.imageExecution as ImageExecution | undefined;
+    const settings = snapshot?.version === 1 ? { ...snapshot.canvas, seed: snapshot.seed } : plan;
     return {
       schemaVersion: 'qwendirector-comfy-execution-evidence/v1',
       scope: 'execution-only',
@@ -100,10 +103,10 @@ export class ComfyPromptExecutor {
         modelStack: Array.isArray(planProfile?.modelStack) ? planProfile.modelStack : [],
       },
       settings: {
-        ...(typeof plan.width === 'number' ? { width: plan.width } : {}),
-        ...(typeof plan.height === 'number' ? { height: plan.height } : {}),
+        ...(typeof settings.width === 'number' ? { width: settings.width } : {}),
+        ...(typeof settings.height === 'number' ? { height: settings.height } : {}),
         ...(typeof plan.length === 'number' ? { frameCount: plan.length } : {}),
-        ...(typeof plan.seed === 'number' ? { seed: plan.seed } : {}),
+        ...(typeof settings.seed === 'number' ? { seed: settings.seed } : {}),
       },
       runtime,
       qualityControl: { status: 'not-performed' },
