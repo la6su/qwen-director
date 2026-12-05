@@ -577,7 +577,33 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
   if (decision === 'success') {
     const externalRunId = window.prompt('Введите подтверждённый ID запуска ComfyUI');
     if (!externalRunId?.trim()) return;
-    const outputJson = window.prompt('Вставьте JSON-массив выходов с logicalName, assetVersionId, sha256 и mimeType. Сначала импортируйте/проверьте результаты в Media Pool.');
+    let suggestedOutputs = '';
+    try {
+      const response = await fetch(`/v1/jobs/${encodeURIComponent(item.id)}/result`, { signal: AbortSignal.timeout(5000) });
+      if (response.ok) {
+        const payload = await response.json();
+        if (payload.attempt_id === item.attempt_id && Array.isArray(payload.assets) && payload.assets.length > 0) {
+          const outputs = payload.assets.map((asset: any) => ({
+            logicalName: asset.logicalName,
+            assetVersionId: asset.id,
+            sha256: asset.sha256,
+            mimeType: asset.mimeType,
+          }));
+          if (outputs.every((output: Record<string, unknown>) =>
+            typeof output.logicalName === 'string' && output.logicalName.trim().length > 0 &&
+            typeof output.assetVersionId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(output.assetVersionId) &&
+            typeof output.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(output.sha256) &&
+            typeof output.mimeType === 'string' && output.mimeType.trim().length > 0) &&
+            new Set(outputs.map((output: { logicalName: string }) => output.logicalName)).size === outputs.length &&
+            new Set(outputs.map((output: { assetVersionId: string }) => output.assetVersionId.toLowerCase())).size === outputs.length) {
+            suggestedOutputs = JSON.stringify(outputs, null, 2);
+          }
+        }
+      }
+    } catch {
+      // Manual entry remains available if result lookup fails.
+    }
+    const outputJson = window.prompt('Проверьте выходы и вставьте JSON-массив с logicalName, assetVersionId, sha256 и mimeType.', suggestedOutputs);
     if (!outputJson) return;
     try {
       const outputs = JSON.parse(outputJson);
