@@ -32,9 +32,13 @@ try {
     MiniMaxH3ImageToVideo: { input:{required:{first_frame:['IMAGE',{}],prompt:['STRING',{}]}},output:['CONDITIONING','LATENT'] },
     LoadImage: { input:{required:{image:['STRING',{}]}},output:['IMAGE'] },
     RandomNoise: { input:{required:{noise_seed:['INT',{}]}},output:['NOISE'] },
-    BasicGuider: { input:{required:{conditioning:['CONDITIONING',{}]}},output:['GUIDER'] },
-    SamplerCustomAdvanced: { input:{required:{noise:['NOISE',{}],guider:['GUIDER',{}],latent_image:['LATENT',{}]}},output:['LATENT'] },
-    VAEDecode: { input:{required:{samples:['LATENT',{}]}},output:['IMAGE'] },
+    ModelSource: { output:['MODEL'] },
+    SigmasSource: { output:['SIGMAS'] },
+    SamplerSource: { output:['SAMPLER'] },
+    VAESource: { output:['VAE'] },
+    BasicGuider: { input:{required:{model:['MODEL',{}],conditioning:['CONDITIONING',{}]}},output:['GUIDER'] },
+    SamplerCustomAdvanced: { input:{required:{noise:['NOISE',{}],guider:['GUIDER',{}],sampler:['SAMPLER',{}],sigmas:['SIGMAS',{}],latent_image:['LATENT',{}]}},output:['LATENT'] },
+    VAEDecode: { input:{required:{samples:['LATENT',{}],vae:['VAE',{}]}},output:['IMAGE'] },
     VHS_VideoCombine: { input:{required:{images:['IMAGE',{}]}},output:['VIDEO'] },
     SaveVideo: { input:{required:{video:['VIDEO',{}],filename_prefix:['STRING',{}]}},output:[] },
   };
@@ -70,18 +74,13 @@ try {
 
   const i2vaGraph = withH3VideoPath({
     h: { class_type: 'MiniMaxH3ImageToVideo', inputs: { first_frame: ['image', 0], prompt: 'Workflow template' } },
-    n: { class_type: 'RandomNoise', inputs: {} },
-    s: { class_type: 'SaveVideo', inputs: {} },
+    n: { class_type: 'RandomNoise', inputs: { noise_seed: 0 } },
+    s: { class_type: 'SaveVideo', inputs: { filename_prefix: 'template' } },
     image: { class_type: 'LoadImage', inputs: { image: 'template.png' } },
   }, { h3Id:'h', noiseId:'n', saveId:'s' });
   const i2vaSaved = await app.inject({ method: 'POST', url: '/v1/workflow-profiles', payload: { id: 'source-smoke-i2va', name: 'I2VA source', graph: i2vaGraph } });
   assert.equal(i2vaSaved.statusCode, 201, i2vaSaved.body);
-  const i2vaSchema = {
-    MiniMaxH3ImageToVideo: { input: { required: { first_frame: ['IMAGE', {}], prompt: ['STRING', {}] } } },
-    RandomNoise: {}, SaveVideo: {},
-    LoadImage: { input: { required: { image: ['STRING', {}] } }, output: ['IMAGE'] },
-  };
-  globalThis.fetch = async () => new Response(JSON.stringify(i2vaSchema), { status: 200 });
+  globalThis.fetch = async () => new Response(JSON.stringify(mockSchema), { status: 200 });
   const i2vaActivated = await app.inject({ method: 'POST', url: '/v1/workflow-profiles/source-smoke-i2va/revisions/1/activate' });
   globalThis.fetch = originalFetch;
   assert.equal(i2vaActivated.statusCode, 200, i2vaActivated.body);
