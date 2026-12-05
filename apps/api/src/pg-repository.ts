@@ -25,27 +25,37 @@ export class PgAttemptRepository {
   get jobs() { return new PgJobRepository(this.pool); }
   constructor(private readonly pool: Pool) {}
 
-  async claimNext(nodeId = process.env.QWEN_NODE_ID ?? 'local') {
-    return this.claim(undefined, nodeId);
+  async claimNext(nodeId = process.env.QWEN_NODE_ID ?? 'local', comfyProbeId?: string) {
+    return this.claim(undefined, nodeId, 60, comfyProbeId);
   }
 
-  async claim(jobId: string | undefined, nodeId = process.env.QWEN_NODE_ID ?? 'local', leaseSeconds = 60) {
+  async claim(jobId: string | undefined, nodeId = process.env.QWEN_NODE_ID ?? 'local', leaseSeconds = 60, comfyProbeId?: string) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const job = await client.query(`select j.id,j.plan_hash,j.adapter_id,j.plan_json,j.required_capabilities from jobs j join nodes n on n.id=$2 and n.status='online' where ($1::uuid is null or j.id=$1) and j.state='queued' and n.capabilities @> j.required_capabilities and not exists (select 1 from attempts active where active.node_id=n.id and active.state in ('leased','running','unknown')) order by j.created_at for update of j skip locked limit 1`, [jobId ?? null, nodeId]);
+      // Registration and heartbeat lock the same row. Read the committed
+      // inventory in a fresh statement after a concurrent replacement finishes.
+      await client.query('select id from nodes where id=$1 for update', [nodeId]);
+      const job = await client.query(`select j.id,j.plan_hash,j.adapter_id,j.plan_json,j.required_capabilities
+        from jobs j join nodes n on n.id=$2
+        where ($1::uuid is null or j.id=$1) and j.state='queued'
+          and director_route_status(j.adapter_id,j.required_capabilities,n.capabilities,n.status,n.heartbeat_at)='compatible'
+          and (j.adapter_id is distinct from 'comfyui' or n.capabilities #>> '{comfyInventory,probeId}'=$3::text)
+          and not exists (select from attempts a where a.node_id=n.id and a.state in ('leased','running','unknown'))
+        order by j.created_at,j.id for update of j skip locked limit 1`, [jobId ?? null,nodeId,comfyProbeId ?? null]);
       if (!job.rowCount) {
         if (jobId) throw new Error('INVALID_STATE');
         await client.query('COMMIT'); return null;
       }
-      jobId = job.rows[0].id;
+      const candidate = job.rows[0];
+      jobId = candidate.id;
       const busy = await client.query(`select 1 from attempts where job_id=$1 and state in ('leased','running','unknown') for update`, [jobId]);
       if (busy.rowCount) throw new Error('RESOURCE_BUSY');
       const token = await client.query(`select coalesce(max(fencing_token),0)+1 as token from attempts where job_id=$1`, [jobId]);
       const attemptId = crypto.randomUUID();
       const result = await client.query(`insert into attempts(id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at) values($1,$2,$3,$4,$5,'leased',now()+($6 * interval '1 second')) returning id,fencing_token`, [attemptId, jobId, nodeId, token.rows[0].token, `${jobId}:${attemptId}`, leaseSeconds]);
       await client.query(`update jobs set state='leased' where id=$1`, [jobId]);
-      await client.query('COMMIT'); return { ...result.rows[0], jobId, planHash:job.rows[0].plan_hash, adapterId:job.rows[0].adapter_id, plan:job.rows[0].plan_json, requiredCapabilities:job.rows[0].required_capabilities, fencingToken:Number(result.rows[0].fencing_token) };
+      await client.query('COMMIT'); return { ...result.rows[0], jobId, planHash:candidate.plan_hash, adapterId:candidate.adapter_id, plan:candidate.plan_json, requiredCapabilities:candidate.required_capabilities, fencingToken:Number(result.rows[0].fencing_token) };
     } catch (error) { await client.query('ROLLBACK'); if ((error as { code?: string }).code === '23505') throw new Error('RESOURCE_BUSY'); throw error; } finally { client.release(); }
   }
 
@@ -56,6 +66,39 @@ export class PgAttemptRepository {
   async fail(attemptId: string, fencingToken: number, error: unknown) {
     const client = await this.pool.connect();
     try { await client.query('BEGIN'); const row = (await client.query(`update attempts set state='failed',error_detail=$3,error_at=now() where id=$1 and fencing_token=$2 and state in ('leased','running') returning job_id`, [attemptId, fencingToken, String(error).slice(0, 4000)])).rows[0]; if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE'); await client.query("update jobs set state=case when state='cancel_requested' then 'cancelled' else 'failed' end where id=$1", [row.job_id]); await client.query('COMMIT'); return { attemptId, jobId: row.job_id, state:'failed', error: String(error) }; } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+  }
+
+  async routing(jobId: string) {
+    const { rows } = await this.pool.query(`select j.state,j.adapter_id,j.required_capabilities,
+      j.plan_json #>> '{workflowProfile,boundary,mode}' as mode,
+      j.plan_json #>> '{workflowProfile,boundary,workbenchKind}' as kind,
+      n.id as node_id,n.instance_id,n.capabilities #>> '{comfyInventory,backendId}' as backend_id,
+      n.capabilities #>> '{comfyInventory,checkedAt}' as checked_at,
+      case when status.reason='compatible' and exists (
+        select from attempts a where a.node_id=n.id and a.state in ('leased','running','unknown')
+      ) then 'busy' else status.reason end as reason,
+      case when status.reason='missing_capabilities' and j.adapter_id='comfyui' then array(
+        select c from jsonb_array_elements_text(j.required_capabilities #> '{comfyInventory,classes}') c
+        where not ((n.capabilities #> '{comfyInventory,classes}') ? c) order by c
+      ) else array[]::text[] end as missing_classes
+      from jobs j left join nodes n on true
+      cross join lateral director_route_status(j.adapter_id,j.required_capabilities,n.capabilities,n.status,n.heartbeat_at) status(reason)
+      where j.id=$1 order by n.instance_id,n.id`, [jobId]);
+    if (!rows.length) throw new Error('NOT_FOUND');
+    const job = rows[0];
+    const requirements = job.required_capabilities?.comfyInventory ?? {version:0,classes:[]};
+    const classes: string[] = requirements.classes ?? [];
+    const family = job.adapter_id === 'comfyui'
+      ? (requirements.version === 1 ? job.kind ?? job.mode ?? 'Ref2VA' : 'unknown')
+      : job.adapter_id;
+    return {
+      jobId, state: job.state, adapterId: job.adapter_id, family,
+      requirements: {...requirements, classCount:classes.length},
+      nodes: rows.filter(row => row.node_id).map(row => ({
+        nodeId:row.node_id, instanceId:row.instance_id, backendId:row.backend_id, checkedAt:row.checked_at,
+        reason:row.reason, missingClasses:row.missing_classes,
+      })),
+    };
   }
 
   async markUnknown(attemptId: string, fencingToken: number, error: unknown, externalRunId?: string) {

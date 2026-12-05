@@ -230,6 +230,7 @@ export class PgJobRepository {
       if (!row) throw new Error('NOT_FOUND');
       if (row.plan_hash !== planHash) throw new Error('APPROVAL_REQUIRED');
       if (row.state !== 'awaiting_approval') throw new Error('INVALID_STATE');
+      if (row.adapter_id === 'comfyui' && row.required_capabilities?.comfyInventory?.version !== 1) throw new Error('COMFY_REQUIREMENTS_UNKNOWN');
       await c.query('insert into approvals(id,job_id,plan_hash,approved_by,retry_budget) values($1,$2,$3,$4,$5)',[randomUUID(),id,planHash,actor,retryBudget]);
       await c.query("update jobs set state='queued' where id=$1",[id]);
       await c.query('COMMIT');
