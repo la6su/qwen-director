@@ -206,8 +206,9 @@ export class PgAttemptRepository {
       const job = await client.query(`select j.id from jobs j join attempts a on a.job_id=j.id
         where a.id=$1 and j.state in ('leased','running') for update of j`,[attemptId]);
       if (!job.rowCount) throw new Error('INVALID_STATE');
+      await client.query('select id from attempts where id=$1 for update', [attemptId]);
       const r = await client.query(`update attempts set state='succeeded' where id=$1 and fencing_token=$2
-        and state in ('leased','running') and lease_expires_at>now() returning job_id`, [attemptId,fencingToken]);
+        and state in ('leased','running') and lease_expires_at>clock_timestamp() returning job_id`, [attemptId,fencingToken]);
       if (!r.rowCount) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
       const linked = await client.query('select logical_name, asset_version_id from attempt_assets where attempt_id=$1', [attemptId]);
       const byName = new Map(linked.rows.map((row) => [row.logical_name, row.asset_version_id]));
