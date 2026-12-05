@@ -388,23 +388,23 @@ async function createJob() {
         if (classes.filter((value) => value === 'TextEncodeQwenImage21').length !== 1 || classes.filter((value) => value === 'SaveImageAdvanced').length !== 1 || !classes.includes('LoadImage')) { result.value = 'Qwen Image workflow has an invalid image-edit boundary'; status.value = 'error'; return; }
       } else if (workbenchKind === 'image-generate') {
         if (classes.filter((value) => value === 'TextEncodeQwenImage21').length !== 1 || classes.filter((value) => value === 'SaveImageAdvanced').length !== 1 || !classes.includes('EmptyLatentImage') || !classes.includes('KSampler') || classes.includes('LoadImage')) { result.value = 'Qwen Image workflow has an invalid text-to-image boundary'; status.value = 'error'; return; }
-      } else {
-      const veda = (profile?.boundary as any)?.mode === 'r2v-2stage-veda';
-      const imageToVideoNode = Object.values(workflow).find((node: any) => node?.class_type === 'MiniMaxH3ImageToVideo') as any;
-      const fl2va = (profile?.boundary as any)?.mode === 'fl2va-i2v' || Boolean(imageToVideoNode?.inputs?.last_frame);
-      const i2va = (profile?.boundary as any)?.mode === 'i2va-i2v' || Boolean(imageToVideoNode?.inputs?.first_frame) && !imageToVideoNode?.inputs?.last_frame;
-      const h3Class = fl2va || i2va ? 'MiniMaxH3ImageToVideo' : 'MiniMaxH3ReferenceToVideo';
-      for (const required of veda ? ['MiniMaxH3ReferenceToVideo','RandomNoise','MMH3UltimateUpscale','VedaSparseAttention','VHS_VideoCombine'] : [h3Class,'RandomNoise','SaveVideo']) {
-        const expected = veda && required === 'RandomNoise' ? 2 : veda && required === 'VHS_VideoCombine' ? 2 : 1;
-        if (classes.filter((value) => value === required).length !== expected) { result.value = `H3 workflow has an invalid ${required} boundary`; status.value = 'error'; return; }
-      }
-      if (fl2va || i2va) {
-        const h3Node = imageToVideoNode;
-        const first = h3Node?.inputs?.first_frame?.[0]; const last = h3Node?.inputs?.last_frame?.[0];
-        if (i2va && (!first || last || classes.filter((value) => value === 'LoadImage').length !== 1 || references.length !== 1 || references[0]?.type !== 'image' || references[0]?.role !== 'first-frame')) { result.value = 'I2VA requires exactly one image assigned as First Frame and wired to first_frame'; status.value = 'error'; return; }
-        if (fl2va && (!first || !last || first === last || classes.filter((value) => value === 'LoadImage').length !== 2)) { result.value = 'FL2VA requires two distinct LoadImage inputs wired to first_frame and last_frame'; status.value = 'error'; return; }
-        if (fl2va && (references.length !== 2 || references.filter((item) => item.type === 'image' && item.role === 'first-frame').length !== 1 || references.filter((item) => item.type === 'image' && item.role === 'last-frame').length !== 1)) { result.value = 'Текущий FL2VA профиль предназначен для анимации между двумя кадрами. Для hero face anchor выберите Qwen Image 2.1 · image-generate; First Frame / Last Frame здесь не нужны.'; status.value = 'error'; return; }
-      }
+      } else if (!workbenchKind || activeH3Workflow.value) {
+        const veda = (profile?.boundary as any)?.mode === 'r2v-2stage-veda';
+        const imageToVideoNode = Object.values(workflow).find((node: any) => node?.class_type === 'MiniMaxH3ImageToVideo') as any;
+        const fl2va = (profile?.boundary as any)?.mode === 'fl2va-i2v' || Boolean(imageToVideoNode?.inputs?.last_frame);
+        const i2va = (profile?.boundary as any)?.mode === 'i2va-i2v' || Boolean(imageToVideoNode?.inputs?.first_frame) && !imageToVideoNode?.inputs?.last_frame;
+        const h3Class = fl2va || i2va ? 'MiniMaxH3ImageToVideo' : 'MiniMaxH3ReferenceToVideo';
+        for (const required of veda ? ['MiniMaxH3ReferenceToVideo','RandomNoise','MMH3UltimateUpscale','VedaSparseAttention','VHS_VideoCombine'] : [h3Class,'RandomNoise','SaveVideo']) {
+          const expected = veda && required === 'RandomNoise' ? 2 : veda && required === 'VHS_VideoCombine' ? 2 : 1;
+          if (classes.filter((value) => value === required).length !== expected) { result.value = `H3 workflow has an invalid ${required} boundary`; status.value = 'error'; return; }
+        }
+        if (fl2va || i2va) {
+          const h3Node = imageToVideoNode;
+          const first = h3Node?.inputs?.first_frame?.[0]; const last = h3Node?.inputs?.last_frame?.[0];
+          if (i2va && (!first || last || classes.filter((value) => value === 'LoadImage').length !== 1 || references.length !== 1 || references[0]?.type !== 'image' || references[0]?.role !== 'first-frame')) { result.value = 'I2VA requires exactly one image assigned as First Frame and wired to first_frame'; status.value = 'error'; return; }
+          if (fl2va && (!first || !last || first === last || classes.filter((value) => value === 'LoadImage').length !== 2)) { result.value = 'FL2VA requires two distinct LoadImage inputs wired to first_frame and last_frame'; status.value = 'error'; return; }
+          if (fl2va && (references.length !== 2 || references.filter((item) => item.type === 'image' && item.role === 'first-frame').length !== 1 || references.filter((item) => item.type === 'image' && item.role === 'last-frame').length !== 1)) { result.value = 'Текущий FL2VA профиль предназначен для анимации между двумя кадрами. Для hero face anchor выберите Qwen Image 2.1 · image-generate; First Frame / Last Frame здесь не нужны.'; status.value = 'error'; return; }
+        }
       }
     }
     const selectedProfile = workflowProfiles.value.find((item) => item.id === selectedProfileId.value);
