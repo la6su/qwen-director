@@ -32,6 +32,7 @@ const outputBytes = Buffer.from(`qwen-edit-output-${randomUUID()}`);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const uploads = [];
 let submittedWorkflow;
+let submissions = 0;
 const comfy = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const chunks = [];
@@ -46,6 +47,7 @@ const comfy = http.createServer(async (req, res) => {
     return json(200, { name:filename, subfolder, type:'input' });
   }
   if (url.pathname === '/prompt' && req.method === 'POST') {
+    submissions++;
     submittedWorkflow = JSON.parse(body.toString()).prompt;
     return json(200, { prompt_id:'mock-qwen-edit-run' });
   }
@@ -62,6 +64,16 @@ const comfyUrl = `http://127.0.0.1:${comfy.address().port}`;
 process.env.COMFYUI_URL = comfyUrl;
 const { app } = await import('../apps/api/src/index.ts');
 const pool = new pg.Pool({ connectionString:process.env.DATABASE_URL });
+// Opt in to a real transfer longer than PostgreSQL's 60-second lease.
+const slowUpload = process.argv.includes('--slow-upload');
+let delayedUploads = 0;
+if (slowUpload) {
+  app.addHook('preHandler', async (request) => {
+    if (request.routeOptions.url !== '/v1/attempts/:attemptId/assets') return;
+    delayedUploads++;
+    await new Promise((resolve) => setTimeout(resolve, 62500));
+  });
+}
 const apiUrl = await app.listen({ host:'127.0.0.1', port:0 });
 const ids = { project:randomUUID(), scene:randomUUID(), shot:randomUUID(), inputA:undefined, inputB:undefined, output:undefined, job:undefined, profile:`qwen-edit-e2e-${randomUUID()}`, node:randomUUID() };
 let worker;
@@ -132,11 +144,13 @@ try {
   const finalState = await waitFor(async()=>{
     const row=(await pool.query('select state from jobs where id=$1',[ids.job])).rows[0];
     return ['succeeded','failed','cancelled'].includes(row?.state) ? row.state : undefined;
-  },'Qwen image-edit worker did not reach a terminal job state');
+  },'Qwen image-edit worker did not reach a terminal job state', slowUpload ? 95000 : 30000);
   if (finalState !== 'succeeded') throw new Error(`QWEN_IMAGE_EDIT_E2E_${finalState}${workerLogs ? `\nworker: ${workerLogs}` : ''}`);
 
   const targetA = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputA, role:'picture', index:0, filename:'base.png' });
   const targetB = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputB, role:'layout', index:1, filename:'reference.png' });
+  assert.equal(submissions, 1);
+  if (slowUpload) assert.equal(delayedUploads, 1);
   assert.equal(uploads.length,2);
   assert.ok(uploads.some((item)=>item.body.includes(assetA)),'worker uploads the selected base AssetVersion bytes');
   assert.ok(uploads.some((item)=>item.body.includes(assetB)),'worker uploads the additional reference AssetVersion bytes');

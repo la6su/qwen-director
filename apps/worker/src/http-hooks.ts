@@ -1,4 +1,8 @@
-import type { AttemptContext, ExecutionHooks, Receipt } from './executor.js';
+import { isDeepStrictEqual } from 'node:util';
+import { ExternalRunUnknownError, type AttemptContext, type ExecutionHooks, type Receipt } from './executor.js';
+
+/** Bound the reconciliation GET so a hung endpoint cannot hold the lease forever. */
+const MANIFEST_PROOF_TIMEOUT_MS = 10_000;
 
 /** API-backed hooks keep fencing enforcement in the coordinator. */
 export class HttpExecutionHooks implements ExecutionHooks {
@@ -29,8 +33,40 @@ export class HttpExecutionHooks implements ExecutionHooks {
       outputs.push({ ...descriptor, assetVersionId: asset.assetVersionId, sha256 });
     }
     const manifest = rawOutputs.length ? { ...candidate, outputs } : output;
-    const r = await fetch(`${this.url(ctx)}/commit`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, manifest }) });
-    if (!r.ok) throw new Error(`COMMIT_FAILED_${r.status}`);
+    // Serialize once: this exact JSON body is what the API stores and what the
+    // reconciliation GET must be compared against.
+    const commitBody = JSON.stringify({ fencingToken: ctx.fencingToken, manifest });
+    let r: Response;
+    try {
+      r = await fetch(`${this.url(ctx)}/commit`, { method: 'POST', headers: this.headers(), body: commitBody });
+    } catch (error) {
+      // The POST may have reached the API and been persisted before the ack was
+      // lost. Prove delivery via the manifest GET instead of failing or retrying;
+      // without proof the outcome stays ambiguous and routes to unknown/reconciliation.
+      if (await this.manifestMatches(ctx, commitBody)) return;
+      throw new ExternalRunUnknownError(`COMMIT_POST_UNREACHABLE_${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!r.ok) {
+      // 4xx errors are explicit rejections and stay failures.
+      if (r.status < 500) throw new Error(`COMMIT_FAILED_${r.status}`);
+      // 5xx: the commit may have persisted before the ack was lost.
+      if (await this.manifestMatches(ctx, commitBody)) return;
+      throw new ExternalRunUnknownError(`COMMIT_POST_UNREACHABLE_${r.status}`);
+    }
+  }
+  /** GET the persisted manifest for exactly this attempt and compare it to the JSON actually POSTed. */
+  private async manifestMatches(ctx: AttemptContext, postedBody: string): Promise<boolean> {
+    try {
+      const response = await fetch(`${this.url(ctx)}/manifest`, { headers: this.headers(), signal: AbortSignal.timeout(MANIFEST_PROOF_TIMEOUT_MS) });
+      if (!response.ok) return false;
+      const stored = await response.json() as { manifest?: unknown };
+      // Only accept an explicit stored manifest property; a bare object body is not proof.
+      if (!stored || typeof stored !== 'object' || !('manifest' in stored)) return false;
+      // JSON.parse drops undefined-valued keys, so this matches the POSTed shape
+      // without re-stringifying large manifests on the normal path.
+      const posted = JSON.parse(postedBody) as { manifest?: unknown };
+      return isDeepStrictEqual(stored.manifest, posted.manifest);
+    } catch { return false; }
   }
   async fail(ctx: AttemptContext, error: unknown) {
     await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
