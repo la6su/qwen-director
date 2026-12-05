@@ -575,7 +575,7 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
   if (!item.attempt_id) return;
   let manifest: Record<string, unknown> = { reconciledBy:'local-ui', decision };
   if (decision === 'success') {
-    const externalRunId = window.prompt('Подтверждённый ComfyUI externalRunId', item.attempt_id);
+    const externalRunId = window.prompt('Введите подтверждённый ID запуска ComfyUI');
     if (!externalRunId?.trim()) return;
     const outputJson = window.prompt('Вставьте JSON-массив выходов с logicalName, assetVersionId, sha256 и mimeType. Сначала импортируйте/проверьте результаты в Media Pool.');
     if (!outputJson) return;
