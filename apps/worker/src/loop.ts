@@ -1,4 +1,4 @@
-export interface WorkerConfig { apiBaseUrl: string; nodeId: string; pollMs?: number; apiToken?: string; }
+export interface WorkerConfig { apiBaseUrl: string; nodeId: string; pollMs?: number; apiToken?: string; currentComfyProbeId?: () => string | undefined; }
 export type ClaimedJob = { jobId: string; attemptId: string; fencingToken: number; planHash: string; adapterId?: string; plan?: Record<string, unknown>; requiredCapabilities?: Record<string, unknown> };
 export type Executor = (job: ClaimedJob) => Promise<void>;
 
@@ -17,7 +17,12 @@ export class WorkerLoop {
   async runOnce(): Promise<'idle' | 'claimed'> {
     if (this.stopped) return 'idle';
     const headers: Record<string,string> = { 'content-type':'application/json' }; if (this.config.apiToken) headers.authorization=`Bearer ${this.config.apiToken}`;
-    const response = await fetch(`${this.config.apiBaseUrl}/v1/worker/claim`, { method: 'POST', headers, body: JSON.stringify({ nodeId: this.config.nodeId }) });
+    // Include the ComfyUI probe ID for claiming only when a successful, authenticated
+    // registration/heartbeat has published one. A fresh boot starts with undefined.
+    const comfyProbeId = this.config.currentComfyProbeId?.();
+    const body: Record<string, unknown> = { nodeId: this.config.nodeId };
+    if (comfyProbeId !== undefined) body.comfyProbeId = comfyProbeId;
+    const response = await fetch(`${this.config.apiBaseUrl}/v1/worker/claim`, { method: 'POST', headers, body: JSON.stringify(body) });
     if (response.status === 204 || response.status === 404) return 'idle';
     if (!response.ok) throw new Error(`CLAIM_FAILED_${response.status}`);
     const job = await response.json() as ClaimedJob;

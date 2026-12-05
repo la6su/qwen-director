@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
+import { probeComfyInventory } from '../apps/worker/src/comfy-inventory.ts';
 
 process.env.QWEN_STORAGE = 'postgres';
 process.env.QWEN_API_AUTOSTART = 'false';
@@ -55,12 +56,16 @@ try {
   await pool.query('insert into projects(id,name) values($1,$2)', [project, 'RefMod E2E']);
   await pool.query('insert into scenes(id,project_id,title,position) values($1,$2,$3,1)', [scene, project, 'scene']);
   await pool.query('insert into shots(id,scene_id,title,position) values($1,$2,$3,1)', [shot, scene, 'refmod']);
-  await pool.query("insert into nodes(id,instance_id,capabilities,status,heartbeat_at) values($1,'refmod-e2e','{}','online',now())", [node]);
-  await pool.query("insert into jobs(id,shot_id,state,plan_hash,idempotency_key,request_hash,adapter_id,plan_json) values($1,$2,'awaiting_approval','refmod-plan','refmod-key','refmod-request','comfyui','{}')", [job, shot]);
+  const { ok, ...probe } = await probeComfyInventory('http://comfy.mock');
+  assert.equal(ok, true);
+  await pool.query("insert into nodes(id,instance_id,capabilities,status,heartbeat_at) values($1,'refmod-e2e',$2,'online',now())",
+    [node, { comfyInventory: { version: 1, ...probe } }]);
+  await pool.query("insert into jobs(id,shot_id,state,plan_hash,idempotency_key,request_hash,adapter_id,plan_json) values($1,$2,'awaiting_approval','refmod-plan','refmod-key','refmod-request','comfyui',$3)",
+    [job, shot, { workflowProfile: { graph, boundary: { workbenchKind: 'refmod-create' } } }]);
   const { PgAttemptRepository } = await import('../apps/api/src/pg-repository.ts');
   const repo = new PgAttemptRepository(pool);
   await repo.jobs.approve(job, 'refmod-plan', 'smoke');
-  const attempt = await repo.claim(job, node);
+  const attempt = await repo.claim(job, node, 60, probe.probeId);
   const ctx = { jobId: job, attemptId: attempt.id, fencingToken: Number(attempt.fencingToken), planHash: 'refmod-plan' };
   graph.creator.inputs.folder = `qwendirector_refmods/${ctx.attemptId}`;
   const executor = new ComfyWorkbenchExecutor('http://comfy.mock', graph, 'refmod-create');

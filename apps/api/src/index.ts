@@ -67,7 +67,7 @@ app.addHook('preHandler', async (request, reply) => {
   } catch(e) {
     const error = e as Error & {code?:string};
     const code = ['22P02','23503'].includes(error.code ?? '') ? 'INVALID_INPUT' : error.message;
-    const known = ['INVALID_INPUT','INVALID_STATE','NOT_FOUND','APPROVAL_REQUIRED','IDEMPOTENCY_CONFLICT'];
+    const known = ['INVALID_INPUT','INVALID_STATE','NOT_FOUND','APPROVAL_REQUIRED','IDEMPOTENCY_CONFLICT','COMFY_REQUIREMENTS_UNKNOWN'];
     return reply.code(code === 'INVALID_INPUT' ? 400 : code === 'NOT_FOUND' ? 404 : known.includes(code) ? 409 : 500).send({code:known.includes(code) ? code : 'STORAGE_ERROR'});
   }
 });
@@ -222,6 +222,11 @@ app.get<{ Params: { id: string } }>('/v1/jobs/:id/attempts', async (request, rep
   if (!detail) return reply.code(404).send({ code: 'NOT_FOUND' });
   return { jobId: request.params.id, attempts: await (attempts as any).listAttempts(request.params.id) };
 });
+app.get<{ Params: { id: string } }>('/v1/jobs/:id/routing', async (request, reply) => {
+  if (!('routing' in attempts) || typeof (attempts as any).routing !== 'function') return reply.code(501).send({ code: 'ROUTING_STORAGE_UNAVAILABLE' });
+  try { return await (attempts as any).routing(request.params.id); }
+  catch (e) { const code = (e as Error).message; return reply.code(code === 'NOT_FOUND' ? 404 : 500).send({ code }); }
+});
 app.get<{ Params: { id: string } }>('/v1/jobs/:id/result', async (request, reply) => { if (!('getJobResult' in attempts)) return reply.code(501).send({code:'RESULT_STORAGE_UNAVAILABLE'}); const result=await (attempts as any).getJobResult(request.params.id); return result ?? reply.code(404).send({code:'NOT_FOUND'}); });
 app.get<{ Params: { id: string } }>('/v1/jobs/:id/export', async (request, reply) => { if (!('getJobResult' in attempts)) return reply.code(501).send({code:'RESULT_STORAGE_UNAVAILABLE'}); const result=await (attempts as any).getJobResult(request.params.id); if (!result) return reply.code(404).send({code:'NOT_FOUND'}); reply.header('content-type','application/json; charset=utf-8').header('content-disposition',`attachment; filename="qwendirector-${request.params.id}.manifest.json"`).header('cache-control','no-store'); return result; });
 app.post<{ Params:{id:string}; Body:{assetVersionId:string;actor:string} }>('/v1/jobs/:id/select-output', async (request, reply) => { if (!('selectJobOutput' in attempts)) return reply.code(501).send({code:'RESULT_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).selectJobOutput(request.params.id,request.body.assetVersionId,request.body.actor); } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
@@ -253,6 +258,9 @@ app.post<{ Body: { logicalName:string; sha256:string; mimeType:string; contentBa
 app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; idempotencyKey?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number } }>('/v1/director/jobs', async (request, reply) => {
   const body = request.body;
   if (!body?.project?.trim() || !body.scene?.trim() || !body.shot?.trim() || ![body.prompt,body.camera,body.action,body.composition,body.lighting,body.sound,body.transition].some((value) => value?.trim())) return reply.code(400).send({ code: 'INVALID_INPUT' });
+  // In-memory storage cannot verify ComfyUI inventory proof: refuse comfy jobs
+  // on the Director path to avoid unsafe claims without PostgreSQL.
+  if (!('jobs' in attempts) && (body.adapterId ?? 'llama.cpp') === 'comfyui') return reply.code(501).send({ code: 'COMFY_STORAGE_REQUIRED' });
   if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== 'string') return reply.code(400).send({ code: 'INVALID_INPUT' });
   const explicitKey = body.idempotencyKey?.trim();
   if ((body.projectId || body.sceneId || body.shotId) && !(body.projectId && body.sceneId && body.shotId)) return reply.code(400).send({ code: 'INCOMPLETE_CATALOG_REFERENCE' });
@@ -262,7 +270,7 @@ app.post<{ Body: { project: string; scene: string; shot: string; projectId?:stri
     const derivedKey = `ui:${createHash('sha256').update(canonicalJson(body)).digest('hex')}`;
     normalizedBody = { ...body, idempotencyKey: derivedKey };
   }
-  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const code = (error as Error).message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
+  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const code = (error as Error).message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code.startsWith('IMAGE_EXECUTION_') || code === 'IMAGE_EDIT_BOUNDARY_INVALID' || code === 'IMAGE_GENERATE_BOUNDARY_INVALID' || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
   const trimmedKey = normalizedBody.idempotencyKey?.trim() || (body.shotId ? `director:${body.shotId}` : undefined);
   const inputShotId = body.shotId ?? null;
   const resolvedProjectId = body.projectId || randomUUID();
@@ -284,7 +292,7 @@ app.post<{ Body: { project: string; scene: string; shot: string; projectId?:stri
   if (key) directorJobsByKey.set(key, { jobId: job.id, state: job.state, planHash: job.planHash, requestHash, projectId: resolvedProjectId, sceneId: resolvedSceneId, shotId: resolvedShotId });
   return reply.code(201).send({ jobId: job.id, projectId: resolvedProjectId, sceneId: resolvedSceneId, shotId: resolvedShotId, state: job.state, planHash: job.planHash, replayed: false, project: body.project, scene: body.scene, shot: body.shot });
 });
-app.post<{ Body: { nodeId?: string; instanceId: string; capabilities: Record<string, unknown> } }>('/v1/nodes/register', async (request, reply) => { if (!nodes) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); try { return await nodes.register(request.body); } catch (e) { return reply.code(409).send({ code:(e as Error).message }); } });
+app.post<{ Body: { nodeId?: string; resumeOnly?: boolean; instanceId: string; capabilities: Record<string, unknown> } }>('/v1/nodes/register', async (request, reply) => { if (!nodes) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); try { return await nodes.register(request.body); } catch (e) { return reply.code(409).send({ code:(e as Error).message }); } });
 app.get('/v1/nodes', async (_request, reply) => { if (!nodes || !('list' in nodes)) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); return { nodes: await (nodes as any).list() }; });
 app.post<{ Body: { prompt:string; camera?:string; action?:string; composition?:string; lighting?:string; sound?:string; music?:string; transition?:string; model?:string } }>('/v1/planner/plan', async (request, reply) => { if (typeof request.body?.prompt !== 'string' || !request.body.prompt.trim()) return reply.code(400).send({ code:'PLANNER_PROMPT_REQUIRED' }); return planBrief(request.body, request.body.model ?? 'local-planner'); });
 app.post<{ Body: { projectId?:string } }>('/v1/planner/sessions', async (request, reply) => {
@@ -414,11 +422,12 @@ app.post<{ Params: { id: string } }>('/v1/workbenches/profiles/:id/activate', as
 });
 app.post<{ Querystring:{ staleSeconds?: string } }>('/v1/admin/nodes/reconcile', async (request, reply) => { if (!nodes || !('markStale' in nodes)) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); const seconds = request.query.staleSeconds ? Number(request.query.staleSeconds) : 30; if (!Number.isFinite(seconds) || seconds < 1) return reply.code(400).send({ code:'INVALID_STALE_WINDOW' }); const result = await (nodes as any).markStale(seconds); return { markedStale: result.rowCount ?? 0, staleSeconds: seconds }; });
 app.post<{ Params: { id: string }; Body: { instanceId: string; capabilities?: Record<string, unknown> } }>('/v1/nodes/:id/heartbeat', async (request, reply) => { if (!nodes) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); try { return await nodes.heartbeat(request.params.id,request.body.instanceId,request.body.capabilities); } catch (e) { return reply.code(409).send({ code:(e as Error).message }); } });
-app.post<{ Body: { nodeId?: string } }>('/v1/worker/claim', async (request, reply) => {
+app.post<{ Body: { nodeId?: string; comfyProbeId?: string } }>('/v1/worker/claim', async (request, reply) => {
   if ('claimNext' in attempts) {
     const nodeId = request.body?.nodeId ?? '00000000-0000-4000-8000-000000000001';
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(nodeId)) return reply.code(400).send({ code: 'INVALID_NODE_ID' });
-    const attempt = await (attempts as any).claimNext(nodeId);
+    const comfyProbeId = typeof request.body?.comfyProbeId === 'string' && request.body.comfyProbeId.trim() ? request.body.comfyProbeId : undefined;
+    const attempt = await (attempts as any).claimNext(nodeId, comfyProbeId);
     if (!attempt) return reply.code(204).send();
     return { jobId: attempt.jobId, attemptId: attempt.id, fencingToken: Number(attempt.fencing_token), planHash: attempt.planHash, adapterId: attempt.adapterId, plan: attempt.plan, requiredCapabilities: attempt.requiredCapabilities };
   }
@@ -429,9 +438,12 @@ app.post<{ Body: { nodeId?: string } }>('/v1/worker/claim', async (request, repl
     return { jobId: job.id, attemptId: attempt.id, fencingToken: attempt.fencingToken, planHash: job.planHash };
   } catch (e) { return reply.code(409).send({ code: (e as Error).message }); }
 });
-app.post<{ Body: { shotId: string; planHash: string; idempotencyKey: string; requestHash: string } }>('/v1/jobs', async (request, reply) => {
+app.post<{ Body: { shotId: string; planHash: string; idempotencyKey: string; requestHash: string; adapterId?: string } }>('/v1/jobs', async (request, reply) => {
   const body = request.body;
   if (!body?.shotId || !body.planHash || !body.idempotencyKey || !body.requestHash) return reply.code(400).send({ code: 'INVALID_INPUT' });
+  // In-memory storage cannot verify ComfyUI inventory proof: refuse comfy jobs on
+  // the low-level path as well, mirroring the Director guard.
+  if (!('jobs' in attempts) && (body.adapterId ?? 'llama.cpp') === 'comfyui') return reply.code(501).send({ code: 'COMFY_STORAGE_REQUIRED' });
   const key = `${body.shotId}:${body.idempotencyKey}`;
   const prior = byKey.get(key);
   if (prior) { if (prior.requestHash !== body.requestHash) return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' }); return { jobId: prior.id, replayed: true, state: prior.state }; }
@@ -441,12 +453,12 @@ app.post<{ Body: { shotId: string; planHash: string; idempotencyKey: string; req
 app.post<{ Params: { id: string }; Body: { planHash: string; actor: string; retryBudget?: number } }>('/v1/jobs/:id/approve', async (request, reply) => {
   if ('jobs' in attempts && 'approve' in (attempts as any).jobs) {
     try { return await (attempts as any).jobs.approve(request.params.id, request.body?.planHash, request.body?.actor, request.body?.retryBudget ?? 0); }
-    catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='APPROVAL_REQUIRED'?409:400).send({code}); }
+    catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='APPROVAL_REQUIRED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); }
   }
   const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.planHash !== request.body.planHash || !request.body.actor) return reply.code(409).send({ code: 'APPROVAL_REQUIRED' }); job.state = 'queued'; return { jobId: job.id, state: job.state };
 });
 app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
-app.post<{ Params: { id: string }; Body: { actor: string } }>('/v1/jobs/:id/retry', async (request, reply) => { if (!('jobs' in attempts) || !('retry' in (attempts as any).jobs)) return reply.code(501).send({code:'RETRY_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).jobs.retry(request.params.id, request.body?.actor); } catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='RETRY_BUDGET_EXHAUSTED'?409:400).send({code}); } });
+app.post<{ Params: { id: string }; Body: { actor: string } }>('/v1/jobs/:id/retry', async (request, reply) => { if (!('jobs' in attempts) || !('retry' in (attempts as any).jobs)) return reply.code(501).send({code:'RETRY_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).jobs.retry(request.params.id, request.body?.actor); } catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='RETRY_BUDGET_EXHAUSTED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); } });
 app.post<{ Params: { id: string } }>('/v1/jobs/:id/claim', async (request, reply) => { const job = jobs.get(request.params.id); if (!job || job.state !== 'queued') return reply.code(409).send({ code: 'INVALID_STATE' }); try { const attempt = await attempts.claim(job.id); job.state = 'queued'; return { attemptId: attempt.id, fencingToken: attempt.fencingToken }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
 app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; sequence: number } }>('/v1/attempts/:attemptId/heartbeat', async (request, reply) => { try { const a = await attempts.heartbeat(request.params.attemptId, request.body.fencingToken, request.body.sequence); const job = await (attempts as any).jobs.get((a as any).job_id); return { attemptId: a.id, state: job?.state ?? a.state, sequence: a.heartbeat_seq }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
 app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; manifest?: unknown } }>('/v1/attempts/:attemptId/commit', async (request, reply) => { try { const a = await attempts.commit(request.params.attemptId, request.body.fencingToken, request.body.manifest ?? {}); const job = jobs.get(a.jobId); if (job) job.state = 'succeeded'; return { attemptId: a.id, state: a.state, manifest: request.body.manifest ?? {} }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
