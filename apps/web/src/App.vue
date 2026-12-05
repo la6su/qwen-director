@@ -66,6 +66,28 @@ const selectedJobAttempts = ref<any[]>([]);
 const selectedJobId = ref('');
 const previewAsset = ref<any>(null);
 const previewUrl = ref('');
+
+// Routing audit state for queued/awaiting Comfy jobs.
+type RoutingNodeEntry = {
+  nodeId: string;
+  instanceId?: string;
+  backendId: string | null;
+  checkedAt: string | null;
+  reason: string;
+  missingClasses: string[];
+};
+type RoutingPayload = {
+  jobId: string;
+  state: string;
+  adapterId: string;
+  family: string;
+  requirements: { version: number; classes?: string[]; classCount?: number };
+  nodes: RoutingNodeEntry[];
+};
+const selectedJobRouting = ref<RoutingPayload | null>(null);
+const routingLoading = ref(false);
+const routingError = ref('');
+let routingRequestId = 0;
 const runtimes = ref<Array<{id:string;ok:boolean;latencyMs:number;capabilities?:{h3?:boolean;classes?:string[];optimizationNodes?:string[];h3Loras?:string[]};resources?:{vramDevices:Array<{name:string;totalBytes:number;freeBytes:number}>}}>>([]);
 const comfySchemaClasses = ref<string[]>([]);
 const nodes = ref<Array<{id:string;instance_id:string;status:string;heartbeat_at:string;capabilities?:Record<string,unknown>}>>([]);
@@ -107,6 +129,21 @@ const jobStateLabels: Record<string, string> = {
   cancelled: 'Отменена',
 };
 function jobStateLabel(value: string) { return jobStateLabels[value] ?? value; }
+
+// Routing reason labels — single source of truth for display text.
+const routingReasonLabels: Record<string, string> = {
+  compatible: 'Совместим',
+  busy: 'Занят (есть активная попытка)',
+  offline: 'Оффлайн или устаревший heartbeat',
+  inventory_stale: 'Срок проверки инвентаря истёк или время некорректно',
+  inventory_unknown: 'Инвентарь неизвестен или невалиден',
+  missing_capabilities: 'Возможности узла не удовлетворяют требованиям',
+  requirements_unknown: 'Требования задачи не определены (version 0)',
+};
+function routingReasonLabel(reason: string): string {
+  return routingReasonLabels[reason] ?? reason;
+}
+
 function profileModelLabel(profile: {model_stack?: Array<{role:string;name:string}>; quality_hint?:string; sampling_steps?:number; graphHash?:string; graph_hash?:string}) { const stack=(profile.model_stack ?? []).filter((item)=>item.role==='diffusion'||item.role==='lora').map((item)=>item.name); const model=stack.join(' + ') || profile.quality_hint || (profile.graphHash ?? profile.graph_hash ?? '').slice(0,12); return Number.isSafeInteger(profile.sampling_steps) && Number(profile.sampling_steps) > 0 ? `${model} · ${profile.sampling_steps} steps` : model; }
 function leaseLabel(value?: string) { if (!value) return ''; const seconds = Math.round((new Date(value).getTime() - Date.now()) / 1000); return seconds <= 0 ? 'lease истёк' : `lease ещё ${seconds} с`; }
 const statusLabels: Record<string, string> = {
@@ -535,8 +572,47 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
   result.value = JSON.stringify(await response.json(), null, 2);
   await loadJobs();
 }
-async function viewJobResult(item: any) { selectedJobAttempts.value = []; const response=await fetch(`/v1/jobs/${item.id}/result`); resultPayload.value=await response.json(); result.value=JSON.stringify(resultPayload.value,null,2); previewAsset.value=null; if (previewUrl.value) { URL.revokeObjectURL(previewUrl.value); previewUrl.value=''; } }
-async function viewJobDetail(item: any) { selectedJobId.value = item.id; const [detailResponse, attemptsResponse]=await Promise.all([fetch(`/v1/jobs/${encodeURIComponent(item.id)}`), fetch(`/v1/jobs/${encodeURIComponent(item.id)}/attempts`)]); if (!detailResponse.ok) return; const detail=await detailResponse.json(); const history=attemptsResponse.ok ? await attemptsResponse.json() : { attempts: [] }; selectedJobAttempts.value = history.attempts ?? []; result.value=JSON.stringify({ ...detail, attemptHistory: selectedJobAttempts.value }, null, 2); }
+async function viewJobResult(item: any) {
+  const requestId = ++routingRequestId;
+  selectedJobId.value = '';
+  selectedJobAttempts.value = [];
+  selectedJobRouting.value = null;
+  routingLoading.value = false;
+  routingError.value = '';
+  const response = await fetch(`/v1/jobs/${encodeURIComponent(item.id)}/result`);
+  const payload = await response.json();
+  if (requestId !== routingRequestId) return;
+  resultPayload.value = payload;
+  result.value = JSON.stringify(payload, null, 2);
+  previewAsset.value = null;
+  if (previewUrl.value) { URL.revokeObjectURL(previewUrl.value); previewUrl.value = ''; }
+}
+async function viewJobDetail(item: any) {
+  const requestId = ++routingRequestId;
+  if (selectedJobId.value !== item.id) {
+    selectedJobAttempts.value = [];
+    selectedJobRouting.value = null;
+  }
+  selectedJobId.value = item.id;
+  const showRouting = item.adapter_id === 'comfyui' && ['queued', 'awaiting_approval'].includes(item.state);
+  routingLoading.value = showRouting && !selectedJobRouting.value;
+  routingError.value = '';
+  const base = `/v1/jobs/${encodeURIComponent(item.id)}`;
+  const read = async (url: string) => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json();
+  };
+  const [detail, history, route] = await Promise.allSettled([
+    read(base), read(base + '/attempts'), showRouting ? read(base + '/routing') : Promise.resolve(null),
+  ]);
+  if (requestId !== routingRequestId) return;
+  selectedJobAttempts.value = history.status === 'fulfilled' ? history.value.attempts ?? [] : [];
+  if (detail.status === 'fulfilled') result.value = JSON.stringify({ ...detail.value, attemptHistory: selectedJobAttempts.value }, null, 2);
+  selectedJobRouting.value = route.status === 'fulfilled' ? route.value : null;
+  if (route.status === 'rejected') routingError.value = 'Не удалось получить сведения об исполнителях.';
+  routingLoading.value = false;
+}
 async function exportJobManifest(jobId: string) { const response=await fetch(`/v1/jobs/${encodeURIComponent(jobId)}/export`); if(!response.ok){ result.value=JSON.stringify(await response.json(),null,2); return; } const url=URL.createObjectURL(await response.blob()); const link=document.createElement('a'); link.href=url; link.download=`qwendirector-${jobId}.manifest.json`; link.click(); window.setTimeout(()=>URL.revokeObjectURL(url),1000); }
 async function exportProjectManifest(projectIdToExport: string) { const response=await fetch(`/v1/projects/${encodeURIComponent(projectIdToExport)}/export`); if(!response.ok){ result.value=JSON.stringify(await response.json(),null,2); return; } const url=URL.createObjectURL(await response.blob()); const link=document.createElement('a'); link.href=url; link.download=`qwendirector-project-${projectIdToExport}.manifest.json`; link.click(); window.setTimeout(()=>URL.revokeObjectURL(url),1000); }
 async function previewAssetVersion(asset: any) {
@@ -662,6 +738,28 @@ async function watchJob() {
           <div class="uk-text-small uk-text-muted uk-margin-small-top"><span v-if="item.attempt_state">Попытка: {{ jobStateLabel(item.attempt_state) }}</span><span v-if="item.adapter_id"> · {{ item.adapter_id }}</span><span v-if="item.heartbeat_seq !== undefined"> · heartbeat {{ item.heartbeat_seq }}</span><span v-if="item.lease_expires_at"> · {{ leaseLabel(item.lease_expires_at) }}</span></div>
           <div v-if="item.error_detail" class="uk-text-danger uk-text-small uk-margin-small-top">{{ item.error_detail.slice(0, 120) }}</div>
           <div v-if="item.state === 'reconciling'" class="uk-alert-warning uk-padding-small uk-text-small" role="alert">Результат внешнего запуска неизвестен. Сверьте attempt в ComfyUI. Успех можно зафиксировать только с AssetVersion выходов и совпадающими SHA-256/MIME.</div>
+          <!-- Routing audit block: shown only for queued/awaiting ComfyUI jobs when detail is selected -->
+          <div v-if="selectedJobId === item.id && item.adapter_id === 'comfyui' && ['queued','awaiting_approval'].includes(item.state)" class="routing-audit uk-margin-small-top">
+            <div v-if="routingLoading" class="uk-text-small uk-text-muted">Загружаем маршрутизацию…</div>
+            <div v-else-if="routingError" class="uk-alert-danger uk-padding-small uk-text-small" role="alert">Ошибка API маршрутизации: {{ routingError }}</div>
+            <template v-else-if="selectedJobRouting">
+              <div v-if="selectedJobRouting.requirements.version !== 1" class="uk-alert-warning uk-padding-small uk-text-small">По сохранённому плану нельзя однозначно определить требования.</div>
+              <div v-else class="uk-text-small uk-margin-bottom">
+                <strong>{{ selectedJobRouting.family }}</strong>
+                <details><summary>Требуемые классы · {{ selectedJobRouting.requirements.classCount }}</summary>{{ selectedJobRouting.requirements.classes?.join(', ') }}</details>
+              </div>
+              <div v-if="!selectedJobRouting.nodes.length" class="uk-alert-warning uk-padding-small uk-text-small">В реестре ещё нет исполнителей.</div>
+              <template v-else>
+                <div v-if="selectedJobRouting.requirements.version === 1 && !selectedJobRouting.nodes.some(n => n.reason === 'compatible')" class="uk-alert-warning uk-padding-small uk-text-small">
+                  {{ selectedJobRouting.nodes.some(n => n.reason === 'busy') ? 'Совместимые исполнители заняты.' : 'Нет исполнителя с подтверждённой совместимостью.' }}
+                </div>
+                <div v-for="node in selectedJobRouting.nodes" :key="node.nodeId" class="routing-node-row uk-margin-small-top">
+                  <div class="uk-text-small"><strong>{{ node.instanceId || node.nodeId }}</strong><span v-if="node.backendId"> · backend {{ node.backendId.slice(0,12) }}</span><span v-if="node.checkedAt" class="uk-text-muted"> · проверен {{ new Date(node.checkedAt).toLocaleTimeString('ru-RU') }}</span></div>
+                  <div class="uk-text-small uk-text-muted">{{ routingReasonLabel(node.reason) }}<span v-if="node.missingClasses.length"> · отсутствуют: {{ node.missingClasses.join(', ') }}</span></div>
+                </div>
+              </template>
+            </template>
+          </div>
           <div class="uk-margin-small-top"><button class="uk-button uk-button-text uk-margin-small-right" @click="viewJobDetail(item)">Подробнее</button><button v-if="['succeeded','failed'].includes(item.state)" class="uk-button uk-button-text uk-margin-small-right" @click="viewJobResult(item)">Результат</button><button v-if="item.state === 'awaiting_approval'" class="uk-button uk-button-text uk-margin-small-right" @click="approveQueueJob(item)">Утвердить</button><button v-if="item.state === 'failed'" class="uk-button uk-button-text uk-margin-small-right" @click="retryQueueJob(item)">Повторить</button><button v-if="['queued','leased','running','cancel_requested'].includes(item.state)" class="uk-button uk-button-text uk-text-danger" @click="cancelQueueJob(item)">Отменить</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-margin-small-right" @click="reconcileQueueJob(item, 'success')">Подтвердить успех с выходами</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-text-danger" @click="reconcileQueueJob(item, 'failed')">Зафиксировать ошибку</button></div>
         </article>
         <p v-if="!visibleJobs.length" class="uk-text-muted">Нет задач в этом состоянии.</p>
@@ -803,6 +901,7 @@ body { margin:0; background:var(--bg); color:var(--text); font-family:Inter, ui-
 .take-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0 8px;color:var(--muted);font-size:11px}.take-toolbar p{margin:0;line-height:1.35}.take-toolbar>div{display:flex;align-items:center;gap:6px;white-space:nowrap}.take-nav{width:25px;height:25px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--text);cursor:pointer}.take-nav:disabled{opacity:.35;cursor:not-allowed}.take-row{border:1px solid transparent;border-radius:8px;padding:8px 6px}.take-row.is-previewed{border-color:#426b96;background:#202f40}.take-row.is-final{box-shadow:inset 2px 0 var(--success)}.take-name{display:flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;color:var(--text);cursor:pointer;text-align:left;font-size:11px}.take-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.take-number{color:var(--muted);font-variant-numeric:tabular-nums}
 .shot-row-wrap{display:flex;align-items:center;border:1px solid transparent;border-radius:8px;margin:2px 0}.shot-row-wrap.is-active{background:#263c58;border-color:#34587e;box-shadow:inset 2px 0 var(--accent)}.shot-row-wrap:hover{background:#1d222a}.shot-row-wrap .shot-row{flex:1;margin:0;border:0}.shot-row-wrap.is-active .shot-row{background:transparent}.shot-tools{display:flex;gap:1px;padding-right:5px;opacity:0}.shot-row-wrap:hover .shot-tools,.shot-row-wrap.is-active .shot-tools{opacity:.8}.shot-tools button{border:0;background:transparent;color:var(--muted);padding:3px;cursor:pointer;font-size:11px}.shot-tools button:disabled{opacity:.25;cursor:not-allowed}
 .queue-history{border-top:1px solid var(--line);padding-top:14px}.history-row{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.35}.history-row:last-child{border-bottom:0}
+.routing-audit{border:1px solid #2a3340;border-radius:8px;padding:8px 10px;background:#161b22}.routing-node-row{padding:4px 0;border-bottom:1px solid #1e2530}.routing-node-row:last-child{border-bottom:0}
 .timeline-strip{margin:14px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#171c22}.timeline-header{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:10px;letter-spacing:.12em}.timeline-header small{letter-spacing:0;font-size:11px}.timeline-track{display:flex;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px}.timeline-shot{display:grid;gap:3px;min-width:130px;padding:9px 10px;border:1px solid var(--line);border-radius:7px;background:#20262e;color:var(--text);text-align:left;cursor:pointer}.timeline-shot:hover,.timeline-shot.is-active{border-color:var(--accent);background:#263c58}.timeline-shot span,.timeline-shot small{color:var(--muted);font-size:10px}.timeline-shot strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .timeline-shot em{display:block;color:var(--muted);font-style:normal;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .prompt-readiness{display:flex;justify-content:space-between;align-items:start;gap:12px}.prompt-score{padding:5px 9px;border:1px solid var(--line);border-radius:99px;color:var(--muted);font-size:11px}.prompt-score.is-ready{border-color:#357b59;background:#173426;color:var(--success)}
