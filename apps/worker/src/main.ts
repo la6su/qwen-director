@@ -2,10 +2,11 @@ import { WorkerLoop } from './loop.js';
 import { execute } from './executor.js';
 import { HttpExecutionHooks } from './http-hooks.js';
 import { LlamaCompletionExecutor, ComfyPromptExecutor, ComfyH3RefModExecutor, ComfyWorkbenchExecutor } from '@qwendirector/workflow-adapters/executors';
-import { createH3WorkflowProfile, injectH3Inputs } from '@qwendirector/workflow-adapters/h3-profile';
+import { injectH3Inputs } from '@qwendirector/workflow-adapters/h3-profile';
 import { comfyReferenceUploadTarget, uploadComfyReference } from '@qwendirector/workflow-adapters/comfy-upload';
 import { resolveWorkbenchPrompt } from './workbench-prompt.js';
 import { cleanupComfyAttemptInputs } from './comfy-input-cleanup.js';
+import { probeComfyInventory, h3FamilyHintFromClasses } from './comfy-inventory.js';
 import { bindWorkbenchImages } from '@qwendirector/workflow-adapters/workbench-catalog';
 
 const apiBaseUrl = process.env.QWEN_API_BASE_URL ?? 'http://127.0.0.1:4310';
@@ -17,17 +18,18 @@ const nodeId = configuredNodeId === 'local'
 const pollMs = Number(process.env.QWEN_WORKER_POLL_MS ?? 1000);
 const apiToken = process.env.QWEN_API_TOKEN;
 const instanceId = process.env.QWEN_INSTANCE_ID ?? 'local-qwen';
-// Capability advertisement is part of scheduling: keep H3 support explicit so
-// capability-aware claims cannot route a video job to a text-only worker.
-let capabilities: Record<string, unknown> = {
-  modalities: ['text', 'image', 'video', 'audio'],
-  adapters: ['llama.cpp', 'comfyui'],
-  h3: true,
-  optimizationNodes: [],
-};
+const bootId = crypto.randomUUID();
+const comfyUrl = process.env.COMFYUI_URL ?? 'http://127.0.0.1:8188';
+const optimizationNodes = ['MiniMaxH3MemoryEfficientSageAttentionPatch', 'ModelAttentionBackend',
+  'MiniMaxLowVRAMAttention', 'EasyCache', 'LazyCache', 'LatentUpscale', 'LatentUpscaleBy'];
+let currentComfyProbeId: string | undefined;
+let registered = false;
+let registrationAttempted = false;
+let publishing = false;
+
 const apiHeaders = (): Record<string,string> => { const headers: Record<string,string> = {'content-type':'application/json'}; if (apiToken) headers.authorization=`Bearer ${apiToken}`; return headers; };
 const hooks = new HttpExecutionHooks(apiBaseUrl, apiToken);
-const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken }, async (job) => {
+const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentComfyProbeId: () => currentComfyProbeId }, async (job) => {
   const ctx = { jobId: job.jobId, attemptId: job.attemptId, fencingToken: job.fencingToken, planHash: job.planHash, plan: job.plan };
   let preserveComfyInputsForReconciliation = false;
   let executionStarted = false;
@@ -62,7 +64,6 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken }, async (j
     else if (job.adapterId === 'comfyui') {
       const profile = job.plan?.workflowProfile as any;
       if (!profile?.graph) throw new Error('MISSING_H3_WORKFLOW_PROFILE');
-      const comfyUrl = process.env.COMFYUI_URL ?? 'http://127.0.0.1:8188';
       const references = Array.isArray(job.plan?.references) ? job.plan.references as Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:string }> : [];
       const workbenchKind = profile.boundary?.workbenchKind as 'actor'|'scene'|'prop'|'layout'|'image-edit'|'image-generate'|'refmod-create'|undefined;
       const refmod = profile.boundary?.mode === 'refmod-i2v';
@@ -145,48 +146,43 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken }, async (j
   }
 });
 
-try {
-  // Advertise the live ComfyUI inventory, not an optimistic static list.
-  const runtimeResponse = await fetch(`${apiBaseUrl}/v1/runtime`);
-  if (runtimeResponse.ok) {
-    const runtime = await runtimeResponse.json() as any;
-    const comfy = Array.isArray(runtime.runtimes) ? runtime.runtimes.find((item: any) => item.id === 'comfyui') : undefined;
-    if (comfy?.capabilities) capabilities = { ...capabilities, h3: comfy.capabilities.h3 === true, optimizationNodes: comfy.capabilities.optimizationNodes ?? [] };
-  }
-  const registration = await fetch(`${apiBaseUrl}/v1/nodes/register`, {
-    method: 'POST', headers: apiHeaders(),
-    body: JSON.stringify({ nodeId, instanceId, capabilities }),
-  });
-  if (!registration.ok) console.error(`[worker] node registration failed: ${registration.status}`);
-} catch (error) {
-  console.error(`[worker] node registration unavailable: ${error instanceof Error ? error.message : String(error)}`);
+async function publishInventory(): Promise<void> {
+  if (publishing) return;
+  publishing = true;
+  try {
+    const probe = await probeComfyInventory(comfyUrl);
+    const inventory = probe.ok ? {
+      version: 1, classes: probe.classes, backendId: probe.backendId,
+      checkedAt: probe.checkedAt, probeId: probe.probeId,
+    } : undefined;
+    if (!inventory) currentComfyProbeId = undefined;
+    const classes = inventory?.classes ?? [];
+    const capabilities = {
+      bootId, modalities: ['text', 'image', 'video', 'audio'], adapters: ['llama.cpp', 'comfyui'],
+      h3: h3FamilyHintFromClasses(classes), optimizationNodes: optimizationNodes.filter(name => classes.includes(name)),
+      comfyInventory: inventory,
+    };
+    const path = registered ? `/v1/nodes/${nodeId}/heartbeat` : '/v1/nodes/register';
+    // A lost registration response may already have committed. On retry,
+    // only insert an absent row or refresh this boot, never replace its successor.
+    const resumeOnly = !registered && registrationAttempted;
+    registrationAttempted = true;
+    const response = await fetch(apiBaseUrl + path, {
+      method: 'POST', headers: apiHeaders(), signal: AbortSignal.timeout(5_000),
+      body: JSON.stringify({nodeId, instanceId, capabilities, ...(resumeOnly ? {resumeOnly} : {})}),
+    });
+    if (!response.ok) throw new Error(`publication returned HTTP ${response.status}`);
+    registered = true;
+    currentComfyProbeId = inventory?.probeId;
+  } catch (error) {
+    currentComfyProbeId = undefined;
+    console.error('[worker] node inventory publication failed:', error instanceof Error ? error.message : String(error));
+  } finally { publishing = false; }
 }
 
-const heartbeat = setInterval(() => {
-  void (async () => {
-    try {
-      const runtimeResponse = await fetch(`${apiBaseUrl}/v1/runtime`);
-      if (runtimeResponse.ok) {
-        const runtime = await runtimeResponse.json() as any;
-        const comfy = Array.isArray(runtime.runtimes) ? runtime.runtimes.find((item: any) => item.id === 'comfyui') : undefined;
-        if (comfy?.capabilities) capabilities = { ...capabilities, h3: comfy.capabilities.h3 === true, optimizationNodes: comfy.capabilities.optimizationNodes ?? [] };
-      }
-    } catch { /* heartbeat below remains the source of node liveness */ }
-    return fetch(`${apiBaseUrl}/v1/nodes/${nodeId}/heartbeat`, { method: 'POST', headers: apiHeaders(), body: JSON.stringify({ instanceId, capabilities }) });
-  })()
-    .then(async (response) => {
-      if (response.ok) return;
-      if (response.status === 409 || response.status === 404) {
-        await fetch(`${apiBaseUrl}/v1/nodes/register`, { method: 'POST', headers: apiHeaders(), body: JSON.stringify({ nodeId, instanceId, capabilities }) });
-        return;
-      }
-      console.error(`[worker] heartbeat failed: ${response.status}`);
-    })
-    .catch((error) => console.error(`[worker] heartbeat failed: ${error instanceof Error ? error.message : String(error)}`));
-}, 15_000);
-
+await publishInventory();
+const heartbeat = setInterval(() => { void publishInventory(); }, 15_000);
 const stop = () => { clearInterval(heartbeat); worker.stop(); };
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
-
 await worker.run();
