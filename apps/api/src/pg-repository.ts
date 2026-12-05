@@ -537,6 +537,46 @@ export class PgAttemptRepository {
       return { assetVersionId: asset.id, logicalName, ...blob };
     } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
   }
+  async recoverCasAsset(logicalName: string, sha256: string, mimeType: string, actor: string, storage: AssetStorage, maxBytes: number) {
+    if (typeof logicalName !== 'string' || !logicalName.trim() || logicalName.length > 200 || logicalName.includes('/') ||
+        typeof actor !== 'string' || !actor.trim() || typeof mimeType !== 'string' || !mimeType.trim() ||
+        typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw new Error('INVALID_INPUT');
+
+    const storageKey = `cas/${sha256.slice(0, 2)}/${sha256}`;
+    let stream: ReadableStream<Uint8Array>;
+    try {
+      stream = await storage.openRead(storageKey);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('ASSET_BLOB_MISSING');
+      throw error;
+    }
+    const reader = stream.getReader();
+    const digest = createHash('sha256');
+    let byteSize = 0;
+    let complete = false;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) { complete = true; break; }
+        byteSize += chunk.value.byteLength;
+        if (byteSize > maxBytes) throw new Error('ASSET_OUTPUT_TOO_LARGE');
+        digest.update(chunk.value);
+      }
+    } finally {
+      if (!complete) await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    if (digest.digest('hex') !== sha256) throw new Error('ASSET_BLOB_HASH_MISMATCH');
+
+    const result = await this.pool.query(`insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance)
+      values($1,$2,$3,$4,$5,$6)
+      on conflict(sha256) do update set sha256=excluded.sha256
+      returning id,sha256,byte_size,mime_type,storage_key`,
+    [randomUUID(), sha256, byteSize, mimeType, storageKey, { actor, logicalName, source:'operator-cas-recovery' }]);
+    const asset = result.rows[0];
+    return { assetVersionId: asset.id, logicalName, sha256: asset.sha256, byteSize: Number(asset.byte_size), mimeType: asset.mime_type, storageKey: asset.storage_key };
+  }
+
   async importAsset(logicalName: string, bytes: Uint8Array, sha256: string, mimeType: string, actor: string, storage: AssetStorage, assetKind = 'reference', tags: string[] = [], derivedFromAssetVersionIds: string[] = []) {
     if (!logicalName || logicalName.length > 200 || logicalName.includes('/') || !actor) throw new Error('INVALID_ASSET_IMPORT');
     if (!['actor','scene','prop','audio','layout','reference','video','other'].includes(assetKind) || tags.some((tag) => typeof tag !== 'string' || tag.length > 40) || derivedFromAssetVersionIds.some((id) => typeof id !== 'string')) throw new Error('INVALID_ASSET_METADATA');
