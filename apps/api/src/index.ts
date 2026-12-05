@@ -246,12 +246,18 @@ app.patch<{ Params: { id: string }; Body: unknown }>('/v1/shots/:id/montage', as
 app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId', async (request, reply) => {
   if (!('getAsset' in attempts)) return reply.code(501).send({ code:'ASSET_STORAGE_UNAVAILABLE' });
   const asset = await (attempts as any).getAsset(request.params.assetVersionId); if (!asset) return reply.code(404).send({ code:'NOT_FOUND' });
+  let stream: ReadableStream<Uint8Array>;
   try {
-    const stream = await assetStorage.openRead(asset.storage_key);
-    const filename = asset.storage_key.split('/').pop() || asset.id;
-    reply.header('content-type', asset.mime_type).header('content-length', String(asset.byte_size)).header('x-content-sha256', asset.sha256).header('cache-control', 'private, max-age=31536000, immutable').header('content-disposition', `inline; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
-    return reply.send(stream);
-  } catch { return reply.code(410).send({ code:'ASSET_BLOB_MISSING' }); }
+    stream = await assetStorage.openRead(asset.storage_key);
+  } catch (err) {
+    reply.header('cache-control', 'no-store');
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return reply.code(410).send({ code:'ASSET_BLOB_MISSING' });
+    request.log.error({ err }, 'asset blob read failed');
+    return reply.code(500).send({ code:'ASSET_BLOB_READ_FAILED' });
+  }
+  const filename = asset.storage_key.split('/').pop() || asset.id;
+  reply.header('content-type', asset.mime_type).header('content-length', String(asset.byte_size)).header('x-content-sha256', asset.sha256).header('cache-control', 'private, max-age=31536000, immutable').header('content-disposition', `inline; filename="${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+  return reply.send(stream);
 });
 app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId/lineage', async (request, reply) => { if (!('getAssetLineage' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); const lineage = await (attempts as any).getAssetLineage(request.params.assetVersionId); if (!lineage) return reply.code(404).send({code:'NOT_FOUND'}); return lineage; });
 app.post<{ Body: { logicalName:string; sha256:string; mimeType:string; contentBase64:string; actor:string; assetKind?:string; tags?:string[]; derivedFromAssetVersionIds?:string[] } }>('/v1/assets/import', async (request, reply) => { if (!('importAsset' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); try { const b=request.body; const bytes=Buffer.from(b.contentBase64 ?? '', 'base64'); const maxBytes=Number(process.env.QWEN_MAX_IMPORT_BYTES ?? 104857600); if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || bytes.length > maxBytes) throw new Error('ASSET_IMPORT_TOO_LARGE'); if (!b.logicalName || !b.sha256 || !b.mimeType || !b.actor || !bytes.length) throw new Error('INVALID_ASSET_IMPORT'); return reply.code(201).send(await (attempts as any).importAsset(b.logicalName,bytes,b.sha256,b.mimeType,b.actor,assetStorage,b.assetKind,b.tags,b.derivedFromAssetVersionIds)); } catch(e) { const code=(e as Error).message; return reply.code(code==='INVALID_ASSET_IMPORT'||code==='INVALID_ASSET_METADATA'||code==='LINEAGE_PARENT_NOT_FOUND'||code==='ASSET_IMPORT_TOO_LARGE'||code==='SHA256_MISMATCH'?400:500).send({code}); } });
