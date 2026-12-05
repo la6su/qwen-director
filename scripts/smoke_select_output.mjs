@@ -12,4 +12,29 @@ try { await pool.query('insert into projects(id,name) values($1,$2)',[p,'select'
 await pool.query("update attempts set state='succeeded' where id=$1", [attempt.id]);
 const confirmed=await app.inject({method:'GET',url:`/v1/jobs/${j}/result`});
 assert.equal(confirmed.json().assets[0].selectable,true);
-const response=await app.inject({method:'POST',url:`/v1/jobs/${j}/select-output`,payload:{assetVersionId:a,actor:'operator'}}); assert.equal(response.statusCode,200); assert.equal(response.json().asset_version_id,a); console.log('OK: operator selects linked final take'); } finally { await pool.query('delete from job_selected_outputs where job_id=$1',[j]); await pool.query('delete from attempt_assets where attempt_id in(select id from attempts where job_id=$1)',[j]); await pool.query('delete from asset_versions where id=$1',[a]); await pool.query('delete from attempts where job_id=$1',[j]); await pool.query('delete from jobs where id=$1',[j]); await pool.query('delete from nodes where id=$1',[n]); await pool.query('delete from shots where id=$1',[sh]); await pool.query('delete from scenes where id=$1',[s]); await pool.query('delete from projects where id=$1',[p]); await pool.end(); await app.close(); }
+const response=await app.inject({method:'POST',url:`/v1/jobs/${j}/select-output`,payload:{assetVersionId:a,actor:'operator'}}); assert.equal(response.statusCode,200); assert.equal(response.json().asset_version_id,a); const excludedId = randomUUID();
+try {
+  await pool.query("insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance) values($1,$2,1,'video/mp4','cas/other',$3)", [excludedId,'b'.repeat(64),{}]);
+  await pool.query('insert into attempt_assets(attempt_id,asset_version_id,logical_name) values($1,$2,$3)', [attempt.id,excludedId,'excluded']);
+  const checkSelection = () => app.inject({method:'POST',url:`/v1/jobs/${j}/select-output`,payload:{assetVersionId:excludedId,actor:'operator'}});
+  const readResult = async () => (await app.inject({method:'GET',url:`/v1/jobs/${j}/result`})).json();
+  await pool.query('insert into attempt_manifests(attempt_id,manifest_hash,manifest) values($1,$2,$3)', [attempt.id,'c'.repeat(64),{outputs:[{assetVersionId:a}]}]);
+  assert.equal((await checkSelection()).statusCode,409);
+  let result = await readResult();
+  assert.equal(result.assets.find(asset => asset.id === excludedId).selectable,false);
+  assert.equal(result.selected_asset_version_id,a);
+  for (const manifest of [{outputs:[]}, {outputs:{}}, {outputs:[{assetVersionId:'invalid-uuid'}]}]) {
+    await pool.query('update attempt_manifests set manifest=$2 where attempt_id=$1', [attempt.id,manifest]);
+    assert.equal((await checkSelection()).statusCode,409);
+  }
+  await pool.query('update attempt_manifests set manifest=$2 where attempt_id=$1', [attempt.id,{}]);
+  assert.equal((await checkSelection()).statusCode,200, 'legacy manifests without outputs preserve linked assets');
+  result = await readResult();
+  assert.equal(result.assets.find(asset => asset.id === excludedId).selectable,true);
+} finally {
+  await pool.query('delete from job_selected_outputs where job_id=$1', [j]);
+  await pool.query('delete from attempt_manifests where attempt_id=$1', [attempt.id]);
+  await pool.query('delete from attempt_assets where attempt_id=$1 and asset_version_id=$2', [attempt.id,excludedId]);
+  await pool.query('delete from asset_versions where id=$1', [excludedId]);
+}
+console.log('OK: final take selection follows manifest outputs and preserves legacy assets'); } finally { await pool.query('delete from job_selected_outputs where job_id=$1',[j]); await pool.query('delete from attempt_assets where attempt_id in(select id from attempts where job_id=$1)',[j]); await pool.query('delete from asset_versions where id=$1',[a]); await pool.query('delete from attempts where job_id=$1',[j]); await pool.query('delete from jobs where id=$1',[j]); await pool.query('delete from nodes where id=$1',[n]); await pool.query('delete from shots where id=$1',[sh]); await pool.query('delete from scenes where id=$1',[s]); await pool.query('delete from projects where id=$1',[p]); await pool.end(); await app.close(); }
