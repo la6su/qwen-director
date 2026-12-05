@@ -1,5 +1,13 @@
 # Контракт workflow adapter v1 (проект)
 
+## Утверждение параметров Qwen Image 2.1
+
+Для новых режиссёрских заявок `image-generate` и `image-edit` координатор определяет параметры по сохранённому графу до расчёта `planHash`. Объект `plan.imageExecution` версии 1 содержит ID активного KSampler, seed и его источник, источник холста и положительного промпта. Форма, очередь и повтор создания с тем же ключом получают сохранённый снимок. Текст, который вычисляет TextGenerate, станет известен только во время исполнения.
+
+Пустые поля сохраняют значения профиля. Явный seed допускает целые числа от 0 до 9007199254740991, включая обе границы. Связанный вход сохраняется, а попытка заменить его литералом завершается ошибкой до утверждения. Для text-to-image явные размеры применяются к активному EmptyLatentImage. При edit источником размера служит граф базового изображения. Переданные через API размеры edit отмечаются как пропущенные. Неопределимый источник показывается как неизвестный. При нескольких активных семплерах координатор отклоняет подготовку.
+
+Worker объявляет `imageExecutionVersion: 1`. При выдаче нового плана очередь проверяет эту возможность вместе с инвентарём ComfyUI. Worker применяет снимок к копии сохранённого графа. Seed TextGenerate независим от seed изображения. Ранее созданные планы без снимка исполняются по прежним правилам.
+
 ## Структурированные заметки continuity для шота
 
 Planner Assist может читать необязательный объект `source_metadata.directing.montage` из каталога шотов. Поддерживаемые поля: `shotScale` (`detail`, `cu`, `mcu_1st`, `ms_2nd`, `wide`, `extreme_wide`), `cameraAxisDeg` (0–359), `screenDirection`, `actionPhase`, `focalCenter` (проценты 0–100), `lightDirection`, `colorBridge` и `motionTempo`. Контракт валидирует диапазоны и ограничивает длину текстовых заметок. Импортированные metadata вне этого namespace не интерпретируются как режиссёрские факты.
@@ -196,3 +204,13 @@ The same output-path check applies to Qwen Image edit/generate profiles. Image g
 ## H3 sampled-output path gate
 
 A regular H3 I2VA/FL2VA/Ref2VA profile is accepted only when one `SamplerCustomAdvanced` or `KSampler` is upstream of its `SaveVideo` node and both the H3 node and `RandomNoise` are ancestors of that same sampler. A RefMod profile additionally requires its `MiniMaxH3RefModApply` and `MiniMaxH3RefModsLoader` to feed the sampled path, with the apply node conditioned by H3. This rejects disconnected H3/noise branches and videos saved from an unrelated source. The two-stage VEDA boundary retains its dedicated path validation. Static reachability does not prove visual quality; runtime socket checks, manual approval, and result QC remain required.
+
+## Маршрутизация ComfyUI по классам графа
+
+Миграция 026 фиксирует требования в `jobs.required_capabilities.comfyInventory`. Версия 1 содержит уникальные классы всего графа, включая дополнительные узлы выбранного варианта. Версия 0 удерживает заявку с неопределимыми требованиями. При выдаче сохраняются остальные ограничения `required_capabilities`.
+
+Worker читает `/object_info` того же бэкенда, которому отправляет граф. При успешной проверке он публикует классы, отпечаток адреса, время и случайный ID пробы. Ошибка чтения отзывает локальную пробу. После подтверждения публикации worker передаёт этот ID при запросе следующего задания. Перезапущенный процесс получает новый идентификатор загрузки. Планировщик сверяет пробу с записью узла, проверяет возраст heartbeat и инвентаря отдельно и выбирает совместимое задание до выдачи аренды. Окно свежести составляет 45 секунд с допуском часов до пяти секунд вперёд. Состав моделей, ассетов и соединений проверяет исполнитель перед отправкой графа.
+
+`GET /v1/jobs/{id}/routing` показывает требования, причины по узлам и недостающие классы. Причина `busy` означает, что совместимый исполнитель занят. Созданная попытка подтверждает фактическую выдачу. См. [инструкцию для аудита](../.agents/skills/comfy-routing-audit/SKILL.md).
+
+При обновлении остановите выдачу через старые экземпляры API, примените миграцию 026, переключите API и затем перезапустите workers с новым протоколом. Старый worker сможет запросить текстовое задание, для ComfyUI потребуется подтверждённая проба.

@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import { compileDirectorPrompt, compileH3BasePrompt, compileH3Fl2VAPrompt, compileH3Ref2VAPrompt, compileQwenImageEditPrompt, getDirectorPromptCompleteness, inspectH3Prompt, type DirectorPromptFields, type H3PromptMode } from '@qwendirector/contracts/prompt';
 import { createH3WorkflowProfile, createH3RefModWorkflowProfile } from '@qwendirector/workflow-adapters/h3-profile';
 import { prepareWorkbenchGraph, validateWorkbenchGraph } from '@qwendirector/workflow-adapters/workbench-catalog';
+import { resolveImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import type { WorkbenchKind } from '@qwendirector/workflow-adapters/workbenches';
 import { buildPlannerContinuityContext, createPlannerDecision, hashPlannerContinuityContext, normalizePlannerContinuityAudit, type PlannerContinuityAudit, type PlannerContinuityContext } from '@qwendirector/contracts/planner';
 import { normalizeH3EventPlan, reviewH3EventCausality, type H3EventPlan } from '@qwendirector/contracts/h3-event-plan';
@@ -41,7 +42,8 @@ export class PgJobRepository {
       const scopedKey = trimmedKey || (shotId ? `director:${shotId}` : undefined);
       if (scopedKey) {
         await c.query('select pg_advisory_xact_lock(hashtextextended($1,0))', [JSON.stringify([shotId ? shotId.toLowerCase() : null, scopedKey])]);
-        const priorQuery = 'select j.id,j.state,j.plan_hash,j.request_hash,j.shot_id,s.id as scene_id,s.project_id from jobs j join shots sh on sh.id=j.shot_id join scenes s on s.id=sh.scene_id where j.idempotency_key=$1';
+        const priorQuery = `select j.id,j.state,j.plan_hash,j.request_hash,j.shot_id,s.id as scene_id,s.project_id,
+          j.plan_json->'imageExecution' as image_execution from jobs j join shots sh on sh.id=j.shot_id join scenes s on s.id=sh.scene_id where j.idempotency_key=$1`;
         const priorFilter = shotId ? ' and j.shot_id=$2' : ' and j.director_created_catalog';
         const priorArgs = shotId ? [scopedKey, shotId] : [scopedKey];
         const prior = (await c.query(priorQuery + priorFilter, priorArgs)).rows[0];
@@ -49,7 +51,7 @@ export class PgJobRepository {
           if (body.projectId && (prior.project_id !== body.projectId.toLowerCase() || prior.scene_id !== body.sceneId?.toLowerCase() || prior.shot_id !== body.shotId?.toLowerCase())) throw new Error('IDEMPOTENCY_CONFLICT');
           if (prior.request_hash !== requestHash) throw new Error('IDEMPOTENCY_CONFLICT');
           await c.query('ROLLBACK');
-          return { jobId:prior.id,state:prior.state,planHash:prior.plan_hash,replayed:true,projectId:body.projectId ?? prior.project_id,sceneId:body.sceneId ?? prior.scene_id,shotId:body.shotId ?? prior.shot_id };
+          return { ...(prior.image_execution ? { imageExecution:prior.image_execution } : {}), jobId:prior.id,state:prior.state,planHash:prior.plan_hash,replayed:true,projectId:body.projectId ?? prior.project_id,sceneId:body.sceneId ?? prior.scene_id,shotId:body.shotId ?? prior.shot_id };
         }
       }
 
@@ -200,21 +202,25 @@ export class PgJobRepository {
         }),
       } : undefined;
       if (promptInspection?.findings.some((finding) => finding.severity === 'error')) throw new Error(`H3_PROMPT_CONTRACT_INVALID:${promptInspection.findings.filter((finding) => finding.severity === 'error').map((finding) => finding.code).join(',')}`);
-      const plan = { project: body.project, scene: body.scene, shot: body.shot, catalog: { projectId, sceneId, shotId }, prompt: compiledPrompt, promptCompleteness, ...(promptInspection ? { promptInspection } : {}), width: body.width, height: body.height, length: planLength, seed: body.seed, ...(plannerReceipt ? { plannerDecision: plannerReceipt } : {}), directorFields: { ...promptFields, references }, ...(eventPlan ? { eventPlan, eventCausalityReview:reviewH3EventCausality(eventPlan) } : {}), references, workflowProfile };
-      const planHash = createHash('sha256').update(canonicalJson(plan)).digest('hex');
-      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
-      const result = { jobId: inserted.rows[0].id, state: inserted.rows[0].state, planHash, replayed: false };
+      const imageExecution = workflowProfile && (workbenchKind === 'image-edit' || workbenchKind === 'image-generate')
+        ? resolveImageExecution(workbenchKind, workflowProfile.graph, body) : undefined;
+      const plan = { ...(imageExecution ? { imageExecution } : {}), project: body.project, scene: body.scene, shot: body.shot, catalog: { projectId, sceneId, shotId }, prompt: compiledPrompt, promptCompleteness, ...(promptInspection ? { promptInspection } : {}), width: body.width, height: body.height, length: planLength, seed: body.seed, ...(plannerReceipt ? { plannerDecision: plannerReceipt } : {}), directorFields: { ...promptFields, references }, ...(eventPlan ? { eventPlan, eventCausalityReview:reviewH3EventCausality(eventPlan) } : {}), references, workflowProfile };
+      const planHash = createHash('sha256').update(canonicalJson(imageExecution ? JSON.parse(JSON.stringify(plan)) : plan)).digest('hex');
+      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, imageExecution ? { imageExecutionVersion: imageExecution.version } : {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
+      const result = { jobId: inserted.rows[0].id, state: inserted.rows[0].state, planHash, replayed: false, ...(imageExecution ? { imageExecution } : {}) };
       await c.query('COMMIT');
       return { ...result, projectId, sceneId, shotId };
     } catch (error) { await c.query('ROLLBACK'); throw error; } finally { c.release(); }
   }
 
   async create(body: { shotId: string; planHash: string; requestHash: string; idempotencyKey: string; requiredCapabilities?: Record<string, unknown>; adapterId?: string; plan?: Record<string, unknown> }) {
+    const required = { ...body.requiredCapabilities };
+    if (body.adapterId === 'comfyui' && body.plan?.imageExecution !== undefined) required.imageExecutionVersion = 1;
     const inserted = await this.pool.query(`insert into jobs
       (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json)
       values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8)
       on conflict(shot_id,idempotency_key) do nothing returning *`,
-    [randomUUID(),body.shotId,body.planHash,body.idempotencyKey,body.requestHash,body.requiredCapabilities ?? {},body.adapterId ?? null,body.plan ?? {}]);
+    [randomUUID(),body.shotId,body.planHash,body.idempotencyKey,body.requestHash,required,body.adapterId ?? null,body.plan ?? {}]);
     const row = inserted.rows[0] ?? (await this.pool.query(
       'select * from jobs where shot_id=$1 and idempotency_key=$2', [body.shotId,body.idempotencyKey])).rows[0];
     if (row.plan_hash !== body.planHash || row.request_hash !== body.requestHash) throw new Error('IDEMPOTENCY_CONFLICT');
@@ -230,6 +236,7 @@ export class PgJobRepository {
       if (!row) throw new Error('NOT_FOUND');
       if (row.plan_hash !== planHash) throw new Error('APPROVAL_REQUIRED');
       if (row.state !== 'awaiting_approval') throw new Error('INVALID_STATE');
+      if (row.adapter_id === 'comfyui' && row.required_capabilities?.comfyInventory?.version !== 1) throw new Error('COMFY_REQUIREMENTS_UNKNOWN');
       await c.query('insert into approvals(id,job_id,plan_hash,approved_by,retry_budget) values($1,$2,$3,$4,$5)',[randomUUID(),id,planHash,actor,retryBudget]);
       await c.query("update jobs set state='queued' where id=$1",[id]);
       await c.query('COMMIT');
