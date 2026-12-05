@@ -46,7 +46,10 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken }, async (j
   };
   const executionHooks = {
     heartbeat: () => pulseLease(),
-    commit: async (attempt: typeof ctx, output: unknown) => { stopLeaseHeartbeat(); return hooks.commit(attempt, output); },
+    // Keep the lease heartbeat alive through hashing/uploads and the commit POST;
+    // stopping it early could let the lease expire mid-commit. It is stopped in the
+    // existing finally block once execution (including commit) has finished.
+    commit: async (attempt: typeof ctx, output: unknown) => hooks.commit(attempt, output),
     fail: async (attempt: typeof ctx, error: unknown) => { stopLeaseHeartbeat(); return hooks.fail(attempt, error); },
     ...(hooks.unknown ? { unknown: async (attempt: typeof ctx, error: unknown, receipt?: { externalRunId: string }) => { stopLeaseHeartbeat(); return hooks.unknown!(attempt, error, receipt); } } : {}),
   };
