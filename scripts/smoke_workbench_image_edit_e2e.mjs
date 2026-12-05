@@ -11,6 +11,10 @@ import { canonicalJson } from '../apps/api/src/pg-jobs.ts';
 import { comfyReferenceUploadTarget } from '../packages/workflow-adapters/src/comfy-upload.ts';
 
 const tamperPlan = process.argv.includes('--tamper-plan');
+const tamperPlanAndHash = process.argv.includes('--tamper-plan-and-hash');
+const missingApproval = process.argv.includes('--missing-approval');
+const legacyPlanHash = process.argv.includes('--legacy-plan-hash');
+const rejectPlan = tamperPlan || tamperPlanAndHash || missingApproval;
 const restartAfterSubmit = process.argv.includes('--restart-after-submit');
 const naturalLease = process.argv.includes('--natural-lease');
 if (naturalLease && !restartAfterSubmit) throw new Error('--natural-lease requires --restart-after-submit');
@@ -202,6 +206,12 @@ try {
   assert.equal(approval.statusCode,200,approval.body);
   assert.equal(approval.json().state,'queued');
   if (tamperPlan) await pool.query("update jobs set plan_json=jsonb_set(plan_json, '{workflowProfile,graph,7,inputs,steps}', '31'::jsonb) where id=$1", [ids.job]);
+  if (tamperPlanAndHash) {
+    const changed = structuredClone(plan); changed.workflowProfile.graph['7'].inputs.steps = 31;
+    await pool.query('update jobs set plan_json=$2, plan_hash=$3 where id=$1', [ids.job, changed, digest(Buffer.from(canonicalJson(changed)))]);
+  }
+  if (missingApproval) await pool.query('delete from approvals where job_id=$1', [ids.job]);
+  if (legacyPlanHash) await pool.query("update jobs set plan_hash='legacy-opaque', required_capabilities=required_capabilities-'planIntegrityVersion' where id=$1", [ids.job]);
 
   // A worker with the right node classes but without snapshot support must wait.
   const oldNode = randomUUID();
@@ -223,7 +233,7 @@ try {
   };
   const worker = startWorker(workerEnv);
 
-  if (tamperPlan) {
+  if (rejectPlan) {
     await waitFor(async () => (await pool.query('select state from jobs where id=$1',[ids.job])).rows[0]?.state === 'failed', 'tampered plan was not rejected');
     assert.equal(mock.submissions.length,0);
     const attempt = (await pool.query('select error_detail from attempts where job_id=$1',[ids.job])).rows[0];
@@ -272,7 +282,7 @@ try {
   } else if (expireAfterSubmit) {
     await waitFor(() => claimedAgain, 'worker did not return to claim after lease loss');
   }
-  if (!tamperPlan) {
+  if (!rejectPlan) {
   if (expireAfterSubmit || restartAfterSubmit) {
     const { rows } = await pool.query(`
       select a.id, a.state, a.error_detail, j.state as job_state,
