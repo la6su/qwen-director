@@ -1,5 +1,7 @@
 # Аудит визуальных источников по сценам
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 **Дата:** 2026-11-17. **Статус:** исследовательская подборка для screenplay draft; это не location lock и не approval дизайна кадров. Фото редакционные/авторские и в большинстве случаев `rights-unverified`: сохранены как внутренние справочные материалы; не загружать в production job и не включать в финальный клип без отдельной проверки прав и необходимости.
 
 ## Сводная проверка
@@ -68,9 +70,9 @@
 
 ## Контакт-листы
 
-- [Акт I](../../references/visual/last-record/acts/act-1/reference-board-act-1.jpg): фасад, interior depth, реальные sleeve refs.
-- [Акт II](../../references/visual/last-record/acts/act-2/reference-board-act-2.jpg): listening setup, cueing mechanics, sleeve refs.
-- [Акт III](../../references/visual/last-record/acts/act-3/reference-board-act-3.jpg): индустриальный фасад-кандидат, booth scale, разнохарактерная аудитория.
+- Акт I (`references/visual/last-record/acts/act-1/reference-board-act-1.jpg`): фасад, interior depth, реальные sleeve refs.
+- Акт II (`references/visual/last-record/acts/act-2/reference-board-act-2.jpg`): listening setup, cueing mechanics, sleeve refs.
+- Акт III (`references/visual/last-record/acts/act-3/reference-board-act-3.jpg`): индустриальный фасад-кандидат, booth scale, разнохарактерная аудитория.
 
 ## Production consequence
 
