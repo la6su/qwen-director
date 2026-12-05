@@ -275,7 +275,18 @@ export class ComfyWorkbenchExecutor extends ComfyPromptExecutor {
     this.preparedEvidence = await this.captureExecutionEvidence(ctx, { workbenchKind: this.kind });
   }
 
-  async collect(receipt: { externalRunId: string }) {
+  async submit(ctx: AttemptContext) {
+    const receipt = await super.submit(ctx);
+    if (this.kind !== 'layout' || !Array.isArray(ctx.plan?.references)) {
+      return receipt;
+    }
+    const derivedFromAssetVersionIds = ctx.plan.references
+      .filter(ref => typeof ref?.assetVersionId === 'string' && (ref.type ?? 'image') === 'image')
+      .map(ref => ref.assetVersionId);
+    return { ...receipt, derivedFromAssetVersionIds };
+  }
+
+  async collect(receipt: { externalRunId: string; derivedFromAssetVersionIds?: string[] }) {
     const result = await super.collect(receipt);
     const outputs = [...result.outputs];
     if (this.kind === 'refmod-create') {
@@ -304,7 +315,20 @@ export class ComfyWorkbenchExecutor extends ComfyPromptExecutor {
     const mapped = outputs.map((output: any) => {
       const slot = this.kind === 'refmod-create' && !output.outputNodeId ? 'refmod' : bindings[output.outputNodeId];
       if (!slot) throw new Error(`WORKBENCH_OUTPUT_NODE_UNMAPPED:${String(output.outputNodeId ?? 'unknown')}`);
-      return { ...output, slot, provenance: { source: 'comfyui.workbench', workbench: this.kind, outputNodeId: output.outputNodeId, slot, externalRunId: receipt.externalRunId } };
+      return {
+        ...output,
+        slot,
+        provenance: {
+          source: 'comfyui.workbench',
+          workbench: this.kind,
+          outputNodeId: output.outputNodeId,
+          slot,
+          externalRunId: receipt.externalRunId,
+          ...(this.kind === 'layout' && receipt.derivedFromAssetVersionIds && {
+            derivedFromAssetVersionIds: receipt.derivedFromAssetVersionIds,
+          }),
+        },
+      };
     });
     if (this.kind !== 'refmod-create') {
       const produced = new Set(mapped.map((output: any) => output.outputNodeId));

@@ -457,10 +457,23 @@ export class PgAttemptRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const attempt = (await client.query("select job_id,state from attempts where id=$1 and fencing_token=$2 for update", [attemptId, fencingToken])).rows[0];
+      const attempt = (await client.query(`select a.state,
+        j.plan_json #>> '{workflowProfile,boundary,workbenchKind}' as workbench,
+        j.plan_json -> 'references' as refs
+        from attempts a join jobs j on j.id=a.job_id
+        where a.id=$1 and a.fencing_token=$2 for update of a`, [attemptId, fencingToken])).rows[0];
       if (!attempt || !['leased','running'].includes(attempt.state)) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
-      const asset = (await client.query(`insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance) values($1,$2,$3,$4,$5,$6)
-        on conflict(sha256) do update set sha256=excluded.sha256 returning id,sha256,byte_size,mime_type,storage_key`, [randomUUID(), blob.sha256, blob.byteSize, blob.mimeType, blob.storageKey, { attemptId, fencingToken, logicalName }])).rows[0];
+      const isLayout = attempt.workbench === 'layout' && blob.mimeType.startsWith('image/');
+      const provenance = { attemptId, fencingToken, logicalName, ...(isLayout ? {
+        derivedFromAssetVersionIds: (Array.isArray(attempt.refs) ? attempt.refs : [])
+          .filter((ref: { type?: string; assetVersionId?: string }) =>
+            typeof ref?.assetVersionId === 'string' && (ref.type ?? 'image') === 'image')
+          .map((ref: { assetVersionId: string }) => ref.assetVersionId),
+      } : {}) };
+      const asset = (await client.query(`insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance,asset_kind)
+        values($1,$2,$3,$4,$5,$6,$7)
+        on conflict(sha256) do update set sha256=excluded.sha256 returning id,sha256,byte_size,mime_type,storage_key`,
+        [randomUUID(), blob.sha256, blob.byteSize, blob.mimeType, blob.storageKey, provenance, isLayout ? 'layout' : 'reference'])).rows[0];
       await client.query('insert into attempt_assets(attempt_id,asset_version_id,logical_name) values($1,$2,$3)', [attemptId, asset.id, logicalName]);
       await client.query('COMMIT');
       return { assetVersionId: asset.id, logicalName, ...blob };
