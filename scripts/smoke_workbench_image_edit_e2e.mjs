@@ -1,12 +1,10 @@
 import './lib/test-database.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { schema, startImageBackend, startImageWorker, stopWorker } from './lib/qwen-image-worker-fixture.mjs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import http from 'node:http';
 import pg from 'pg';
 import { canonicalJson } from '../apps/api/src/pg-jobs.ts';
 import { comfyReferenceUploadTarget } from '../packages/workflow-adapters/src/comfy-upload.ts';
@@ -16,52 +14,12 @@ process.env.QWEN_API_AUTOSTART = 'false';
 const root = await mkdtemp(join(tmpdir(), 'qwendirector-qwen-edit-e2e-'));
 process.env.QWEN_ASSET_ROOT = root;
 
-const schema = {
-  LoadImage: { input:{ required:{ image:['STRING',{}] } }, output:['IMAGE'] },
-  TextEncodeQwenImage21: { input:{ required:{ clip:['CLIP',{}], prompt:['STRING',{}], negative_prompt:['STRING',{}], resolution:['INT',{}], images:['COMFY_AUTOGROW_V3',{ template:{ input:{ required:{ image:['IMAGE',{}] } }, names:['image_1','image_2'], min:0 } }] }, optional:{ vae:['VAE',{}] } }, output:['CONDITIONING','CONDITIONING','LATENT'] },
-  CLIPLoader: { input:{ required:{ clip_name:['STRING',{}], type:['STRING',{}] } }, output:['CLIP'] },
-  VAELoader: { input:{ required:{ vae_name:['STRING',{}] } }, output:['VAE'] },
-  VAEEncode: { input:{ required:{ pixels:['IMAGE',{}], vae:['VAE',{}] } }, output:['LATENT'] },
-  UNETLoader: { input:{ required:{ unet_name:['STRING',{}], weight_dtype:['STRING',{}] } }, output:['MODEL'] },
-  KSampler: { input:{ required:{ model:['MODEL',{}], seed:['INT',{}], steps:['INT',{}], cfg:['FLOAT',{}], sampler_name:['STRING',{}], scheduler:['STRING',{}], positive:['CONDITIONING',{}], negative:['CONDITIONING',{}], latent_image:['LATENT',{}], denoise:['FLOAT',{}] } }, output:['LATENT'] },
-  VAEDecode: { input:{ required:{ samples:['LATENT',{}], vae:['VAE',{}] } }, output:['IMAGE'] },
-  SaveImageAdvanced: { input:{ required:{ images:['IMAGE',{}], filename_prefix:['STRING',{}], format:['COMFY_DYNAMICCOMBO_V3',{ options:[{ key:'png', inputs:{ required:{ bit_depth:['COMBO',{ options:['8-bit','16-bit'] }], input_color_space:['COMBO',{ options:['sRGB'] }] } } }] }] } }, output:['IMAGE'] },
-};
 const assetA = Buffer.from(`base-image-${randomUUID()}`);
 const assetB = Buffer.from(`reference-image-${randomUUID()}`);
 const outputBytes = Buffer.from(`qwen-edit-output-${randomUUID()}`);
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const uploads = [];
-let submittedWorkflow;
-let submissions = 0;
-const comfy = http.createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-  const chunks = [];
-  for await (const chunk of req) chunks.push(Buffer.from(chunk));
-  const body = Buffer.concat(chunks);
-  const json = (status, value) => { res.writeHead(status, { 'content-type':'application/json' }); res.end(JSON.stringify(value)); };
-  if (url.pathname === '/object_info') return json(200, schema);
-  if (url.pathname === '/upload/image' && req.method === 'POST') {
-    const filename = body.toString().match(/filename="([^"]+)"/)?.[1];
-    const subfolder = body.toString().match(/name="subfolder"\r\n\r\n([^\r]+)/)?.[1] ?? '';
-    uploads.push({ filename, subfolder, body });
-    return json(200, { name:filename, subfolder, type:'input' });
-  }
-  if (url.pathname === '/prompt' && req.method === 'POST') {
-    submissions++;
-    submittedWorkflow = JSON.parse(body.toString()).prompt;
-    return json(200, { prompt_id:'mock-qwen-edit-run' });
-  }
-  if (url.pathname === '/history/mock-qwen-edit-run') return json(200, {
-    'mock-qwen-edit-run': { status:{ status_str:'success', completed:true }, outputs:{ '9':{ images:[{ filename:'edited.png', subfolder:'', type:'output' }] } } },
-  });
-  if (url.pathname === '/view') { res.writeHead(200, { 'content-type':'image/png' }); return res.end(outputBytes); }
-  if (url.pathname === '/interrupt') return json(200, {});
-  return json(404, { error:'not found' });
-});
-
-await new Promise((resolve) => comfy.listen(0, '127.0.0.1', resolve));
-const comfyUrl = `http://127.0.0.1:${comfy.address().port}`;
+const mock = await startImageBackend({ files: { 'edited.png': outputBytes } });
+const { uploads, url: comfyUrl } = mock;
 process.env.COMFYUI_URL = comfyUrl;
 const { app } = await import('../apps/api/src/index.ts');
 const pool = new pg.Pool({ connectionString:process.env.DATABASE_URL });
@@ -166,7 +124,7 @@ try {
     assert.equal(error.code,code);
   }
   assert.equal((await pool.query('select count(*)::int as n from jobs where shot_id=$1',[ids.shot])).rows[0].n,1);
-  assert.equal(submissions,0);
+  assert.equal(mock.submissions.length,0);
   const revision = structuredClone(graph);
   revision['7'].inputs.steps = 9;
   const reimport = await app.inject({method:'POST',url:'/v1/workbenches/profiles',payload:{id:ids.profile,name:'updated',kind:'image-edit',graph:revision,imageNodeIds:['2','1'],outputBindings:{'9':'image'}}});
@@ -192,9 +150,7 @@ try {
     assert.equal(claimed.statusCode,204,claimed.body);
   } finally { await pool.query('delete from nodes where id=$1',[oldNode]); }
   const workerEnv = { ...process.env, QWEN_API_BASE_URL:apiUrl, QWEN_NODE_ID:ids.node, QWEN_INSTANCE_ID:'qwen-edit-worker-e2e', QWEN_WORKER_POLL_MS:'20', QWEN_COMFY_POLL_MS:'10', QWEN_COMFY_TIMEOUT_MS:'10000', QWEN_ASSET_ROOT:root, QWEN_API_AUTOSTART:'false', COMFYUI_URL:comfyUrl };
-  worker = spawn(process.execPath,['--import','tsx','apps/worker/src/main.ts'],{ cwd:process.cwd(), env:workerEnv, stdio:['ignore','pipe','pipe'] });
-  worker.stdout.on('data',(chunk)=>{ workerLogs=(workerLogs+chunk.toString()).slice(-5000); });
-  worker.stderr.on('data',(chunk)=>{ workerLogs=(workerLogs+chunk.toString()).slice(-5000); });
+  worker = startImageWorker(workerEnv, chunk => { workerLogs = (workerLogs + chunk.toString()).slice(-5000); });
 
   const finalState = await waitFor(async()=>{
     const row=(await pool.query('select state from jobs where id=$1',[ids.job])).rows[0];
@@ -204,7 +160,8 @@ try {
 
   const targetA = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputA, role:'picture', index:0, filename:'base.png' });
   const targetB = comfyReferenceUploadTarget({ attemptId:(await pool.query('select id from attempts where job_id=$1',[ids.job])).rows[0].id, assetVersionId:ids.inputB, role:'layout', index:1, filename:'reference.png' });
-  assert.equal(submissions, 1);
+  assert.equal(mock.submissions.length, 1);
+  const submittedWorkflow = mock.submissions[0].prompt;
   assert.equal(submittedWorkflow['7'].inputs.seed,42);
   assert.equal(submittedWorkflow['7'].inputs.steps,30);
   assert.deepEqual(submittedWorkflow['7'].inputs.latent_image,['10',0]);
@@ -234,10 +191,7 @@ try {
   assert.deepEqual(Buffer.from(stored.rawPayload),outputBytes);
   console.log('OK: approved Qwen image-edit job → ordered AssetVersion injection → mocked ComfyUI → durable CAS image manifest');
 } finally {
-  if (worker && worker.exitCode === null) {
-    worker.kill('SIGINT');
-    await Promise.race([once(worker,'exit'),new Promise((resolve)=>setTimeout(resolve,2000))]);
-  }
+  if (worker) await stopWorker(worker);
   if (ids.job) {
     await pool.query('delete from attempt_manifests where attempt_id in(select id from attempts where job_id=$1)',[ids.job]);
     await pool.query('delete from attempt_assets where attempt_id in(select id from attempts where job_id=$1)',[ids.job]);
@@ -254,6 +208,6 @@ try {
   if (assetIds.length) await pool.query('delete from asset_versions where id=any($1::uuid[])',[assetIds]);
   await pool.end();
   await app.close();
-  await new Promise((resolve)=>comfy.close(resolve));
+  await mock.close();
   await rm(root,{recursive:true,force:true});
 }
