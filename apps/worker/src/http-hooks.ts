@@ -28,7 +28,10 @@ export class HttpExecutionHooks implements ExecutionHooks {
       const digest = await crypto.subtle.digest('SHA-256', bytes);
       const sha256 = [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
       const upload = await fetch(`${this.url(ctx)}/assets`, { method:'POST', headers:this.headers(), body: JSON.stringify({ fencingToken:ctx.fencingToken, logicalName:item.logicalName, mimeType:item.mimeType ?? 'application/octet-stream', sha256, contentBase64:item.contentBase64 }) });
-      if (!upload.ok) throw new Error(`ASSET_UPLOAD_FAILED_${upload.status}`);
+      if (!upload.ok) {
+        if (upload.status === 409) console.error(`[worker] unregistered CAS candidate job=${ctx.jobId} attempt=${ctx.attemptId} sha256=${sha256}`);
+        throw new Error(`ASSET_UPLOAD_FAILED_${upload.status}`);
+      }
       const asset = await upload.json() as { assetVersionId:string };
       const { contentBase64: _content, ...descriptor } = item;
       outputs.push({ ...descriptor, assetVersionId: asset.assetVersionId, sha256 });

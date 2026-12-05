@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { AmbiguousComfySubmitError, ComfyPromptExecutor } from '../packages/workflow-adapters/src/executors.ts';
 import { execute } from '../apps/worker/src/executor.ts';
+import { HttpExecutionHooks } from '../apps/worker/src/http-hooks.ts';
+import { createHash } from 'node:crypto';
 
 const originalFetch = globalThis.fetch;
 const attemptId = 'd5d8b2ce-b7a1-4bdb-890b-12998a66a331';
@@ -54,6 +56,24 @@ try {
   }), /COMFY_SUBMIT_OUTCOME_UNKNOWN/);
   assert.equal(unknownCount, 1);
   assert.equal(failedCount, 0, 'ambiguous submit must not be recorded as ordinary failure');
+
+  const originalError = console.error;
+  const logged = [];
+  try {
+    console.error = (...args) => logged.push(args.join(' '));
+    globalThis.fetch = async () => new Response('', { status:409 });
+    const outputBytes = Buffer.from('synthetic recovery candidate');
+    const digest = createHash('sha256').update(outputBytes).digest('hex');
+    await assert.rejects(new HttpExecutionHooks('http://127.0.0.1').commit(context, {
+      outputs:[{ logicalName:'out.png', mimeType:'image/png', contentBase64:outputBytes.toString('base64') }],
+    }), /ASSET_UPLOAD_FAILED_409/);
+    assert.equal(logged.length, 1);
+    assert.ok(logged[0].includes(`sha256=${digest}`));
+    assert.ok(logged[0].includes(`attempt=${attemptId}`));
+    assert.ok(!logged[0].includes(outputBytes.toString('base64')));
+  } finally {
+    console.error = originalError;
+  }
 
   console.log('OK: ComfyUI submit receipt recovery, unknown fencing path, and definitive 4xx refusal');
 } finally {
