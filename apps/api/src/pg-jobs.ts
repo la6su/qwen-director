@@ -144,7 +144,12 @@ export class PgJobRepository {
         ? submittedReferences.map((reference: any) => ({ assetVersionId: reference.assetVersionId, filename: reference.filename, type: reference.type ?? 'image', role: reference.role ?? (reference.type === 'audio' ? 'audio' : reference.type === 'video' ? 'video' : 'picture') }))
         : (await c.query('select asset_version_id as "assetVersionId",logical_name as filename,media_type as type,role from shot_reference_assets where shot_id=$1 order by position', [shotId])).rows;
       const namesUnboundImageReferences = /\bPicture\s+\d+\b/i.test([body.prompt, body.action, body.composition].filter(Boolean).join('\n'));
-      if (namesUnboundImageReferences && !references.some((reference: any) => reference.type === 'image')) throw new Error('WORKBENCH_IMAGE_REFERENCES_REQUIRED');
+      if (namesUnboundImageReferences && !references.some((reference: any) => reference.type === 'image')) {
+        if (workflowProfile && !('workbenchKind' in workflowProfile.boundary)) {
+          throw new Error('H3_PROMPT_CONTRACT_INVALID:H3_REFERENCE_LABEL_UNBOUND');
+        }
+        throw new Error('WORKBENCH_IMAGE_REFERENCES_REQUIRED');
+      }
       if (references.some((reference: any) => typeof reference.assetVersionId !== 'string' || typeof reference.filename !== 'string')) throw new Error('INVALID_REFERENCE_PLAN');
       if (references.some((reference: any) => !['picture','actor','set','prop','layout','first-frame','last-frame','audio','video'].includes(reference.role) || (reference.type === 'audio' && reference.role !== 'audio') || (reference.type === 'video' && reference.role !== 'video') || (reference.type !== 'audio' && reference.type !== 'video' && ['audio','video'].includes(reference.role)) || (['first-frame','last-frame'].includes(reference.role) && reference.type !== 'image'))) throw new Error('INVALID_REFERENCE_ROLE');
       if (references.length) {
