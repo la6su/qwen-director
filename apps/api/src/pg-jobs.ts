@@ -7,7 +7,7 @@ import type { WorkbenchKind } from '@qwendirector/workflow-adapters/workbenches'
 import { buildPlannerContinuityContext, createPlannerDecision, hashPlannerContinuityContext, normalizePlannerContinuityAudit, type PlannerContinuityAudit, type PlannerContinuityContext } from '@qwendirector/contracts/planner';
 import { normalizeH3EventPlan, reviewH3EventCausality, type H3EventPlan } from '@qwendirector/contracts/h3-event-plan';
 
-function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   const record = value as Record<string, unknown>;
@@ -30,6 +30,29 @@ export class PgJobRepository {
     const c = await this.pool.connect();
     try {
       await c.query('BEGIN');
+
+      if ((body.projectId || body.sceneId || body.shotId) && !(body.projectId && body.sceneId && body.shotId)) throw new Error('INCOMPLETE_CATALOG_REFERENCE');
+      const requestHash = createHash('sha256').update(canonicalJson(body)).digest('hex');
+      const trimmedKey = body.idempotencyKey?.trim();
+      let projectId = body.projectId, sceneId = body.sceneId, shotId = body.shotId;
+      let continuityContextHash: string | undefined;
+      let continuityContext: PlannerContinuityContext | undefined;
+
+      const scopedKey = trimmedKey || (shotId ? `director:${shotId}` : undefined);
+      if (scopedKey) {
+        await c.query('select pg_advisory_xact_lock(hashtextextended($1,0))', [JSON.stringify([shotId ? shotId.toLowerCase() : null, scopedKey])]);
+        const priorQuery = 'select j.id,j.state,j.plan_hash,j.request_hash,j.shot_id,s.id as scene_id,s.project_id from jobs j join shots sh on sh.id=j.shot_id join scenes s on s.id=sh.scene_id where j.idempotency_key=$1';
+        const priorFilter = shotId ? ' and j.shot_id=$2' : ' and j.director_created_catalog';
+        const priorArgs = shotId ? [scopedKey, shotId] : [scopedKey];
+        const prior = (await c.query(priorQuery + priorFilter, priorArgs)).rows[0];
+        if (prior) {
+          if (body.projectId && (prior.project_id !== body.projectId.toLowerCase() || prior.scene_id !== body.sceneId?.toLowerCase() || prior.shot_id !== body.shotId?.toLowerCase())) throw new Error('IDEMPOTENCY_CONFLICT');
+          if (prior.request_hash !== requestHash) throw new Error('IDEMPOTENCY_CONFLICT');
+          await c.query('ROLLBACK');
+          return { jobId:prior.id,state:prior.state,planHash:prior.plan_hash,replayed:true,projectId:body.projectId ?? prior.project_id,sceneId:body.sceneId ?? prior.scene_id,shotId:body.shotId ?? prior.shot_id };
+        }
+      }
+
       const quotaRaw = process.env.QWEN_MAX_PENDING_JOBS ?? '0';
       const maxPending = Number(quotaRaw);
       if (!Number.isSafeInteger(maxPending) || maxPending < 0) throw new Error('INVALID_JOB_QUOTA_CONFIG');
@@ -37,9 +60,6 @@ export class PgJobRepository {
         const pending = await c.query("select count(*)::int as count from jobs where state in ('awaiting_approval','queued','leased','running','cancel_requested','reconciling')");
         if (pending.rows[0].count >= maxPending) throw new Error('JOB_QUOTA_EXCEEDED');
       }
-      let projectId = body.projectId, sceneId = body.sceneId, shotId = body.shotId;
-      let continuityContextHash: string | undefined;
-      let continuityContext: PlannerContinuityContext | undefined;
       if (projectId || sceneId || shotId) {
         if (!projectId || !sceneId || !shotId) throw new Error('INCOMPLETE_CATALOG_REFERENCE');
         const hierarchy = (await c.query(`select p.id as project_id, s.id as scene_id, sh.id as shot_id from projects p join scenes s on s.project_id=p.id join shots sh on sh.scene_id=s.id where p.id=$1 and s.id=$2 and sh.id=$3`,[projectId,sceneId,shotId])).rows[0];
@@ -65,6 +85,9 @@ export class PgJobRepository {
         await c.query('insert into scenes(id,project_id,title,position) values($1,$2,$3,1)', [sceneId, projectId, body.scene]);
         await c.query('insert into shots(id,scene_id,title,position) values($1,$2,$3,1)', [shotId, sceneId, body.shot]);
       }
+
+      const idem = scopedKey || `director:${shotId}`;
+
       const promptCompleteness = getDirectorPromptCompleteness(body);
       let plannerReceipt: { decisionHash: string; sessionId: string; continuityAudit: PlannerContinuityAudit; continuityContext?: PlannerContinuityContext; continuityContextHash?: string; provenance: Record<string, unknown> } | undefined;
       if (body.plannerDecision) {
@@ -86,10 +109,6 @@ export class PgJobRepository {
         if (!recorded) throw new Error('PLANNER_DECISION_NOT_IN_SESSION');
         plannerReceipt = { decisionHash: receipt.decisionHash, sessionId: receipt.sessionId, continuityAudit, ...(receipt.continuityContext ? { continuityContext:receipt.continuityContext, continuityContextHash:receipt.continuityContextHash } : {}), provenance: receipt.provenance };
       }
-      const requestHash = createHash('sha256').update(canonicalJson(body)).digest('hex');
-      const idem = body.idempotencyKey?.trim() || `director:${shotId}`;
-      const prior = (await c.query('select id,state,plan_hash,request_hash from jobs where shot_id=$1 and idempotency_key=$2',[shotId,idem])).rows[0];
-      if (prior) { if (prior.request_hash !== requestHash) throw new Error('IDEMPOTENCY_CONFLICT'); await c.query('ROLLBACK'); return { jobId:prior.id,state:prior.state,planHash:prior.plan_hash,replayed:true,projectId,sceneId,shotId }; }
       // Persist the latest director form as the shot's immutable-by-revision prompt
       // before creating the execution plan. This keeps catalog/timeline state in
       // sync with the approved job while preserving prompt revision history.
@@ -183,7 +202,7 @@ export class PgJobRepository {
       if (promptInspection?.findings.some((finding) => finding.severity === 'error')) throw new Error(`H3_PROMPT_CONTRACT_INVALID:${promptInspection.findings.filter((finding) => finding.severity === 'error').map((finding) => finding.code).join(',')}`);
       const plan = { project: body.project, scene: body.scene, shot: body.shot, catalog: { projectId, sceneId, shotId }, prompt: compiledPrompt, promptCompleteness, ...(promptInspection ? { promptInspection } : {}), width: body.width, height: body.height, length: planLength, seed: body.seed, ...(plannerReceipt ? { plannerDecision: plannerReceipt } : {}), directorFields: { ...promptFields, references }, ...(eventPlan ? { eventPlan, eventCausalityReview:reviewH3EventCausality(eventPlan) } : {}), references, workflowProfile };
       const planHash = createHash('sha256').update(canonicalJson(plan)).digest('hex');
-      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user']);
+      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
       const result = { jobId: inserted.rows[0].id, state: inserted.rows[0].state, planHash, replayed: false };
       await c.query('COMMIT');
       return { ...result, projectId, sceneId, shotId };

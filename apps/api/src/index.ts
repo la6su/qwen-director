@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual, createHash } from 'node:crypto';
+import { canonicalJson } from './pg-jobs.js';
 import { readFileSync } from 'node:fs';
 import { createAttemptRepository, createNodeRepository, createAssetStorage } from './storage-factory.js';
 import { createH3WorkflowProfile, createH3RefModWorkflowProfile } from '@qwendirector/workflow-adapters/h3-profile';
@@ -16,6 +17,8 @@ type State = 'awaiting_approval' | 'queued' | 'leased' | 'reconciling' | 'succee
 type Job = { id: string; shotId: string; planHash: string; requestHash: string; state: State; createdAt: string; };
 const jobs = new Map<string, Job>();
 const byKey = new Map<string, Job>();
+type DirectorMemoryJob = { jobId: string; state: State; planHash: string; requestHash: string; projectId: string; sceneId: string; shotId: string };
+const directorJobsByKey = new Map<string, DirectorMemoryJob>();
 const attempts = createAttemptRepository();
 const nodes = createNodeRepository();
 const assetStorage = createAssetStorage();
@@ -247,17 +250,39 @@ app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId', as
 });
 app.get<{ Params: { assetVersionId: string } }>('/v1/assets/:assetVersionId/lineage', async (request, reply) => { if (!('getAssetLineage' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); const lineage = await (attempts as any).getAssetLineage(request.params.assetVersionId); if (!lineage) return reply.code(404).send({code:'NOT_FOUND'}); return lineage; });
 app.post<{ Body: { logicalName:string; sha256:string; mimeType:string; contentBase64:string; actor:string; assetKind?:string; tags?:string[]; derivedFromAssetVersionIds?:string[] } }>('/v1/assets/import', async (request, reply) => { if (!('importAsset' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); try { const b=request.body; const bytes=Buffer.from(b.contentBase64 ?? '', 'base64'); const maxBytes=Number(process.env.QWEN_MAX_IMPORT_BYTES ?? 104857600); if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || bytes.length > maxBytes) throw new Error('ASSET_IMPORT_TOO_LARGE'); if (!b.logicalName || !b.sha256 || !b.mimeType || !b.actor || !bytes.length) throw new Error('INVALID_ASSET_IMPORT'); return reply.code(201).send(await (attempts as any).importAsset(b.logicalName,bytes,b.sha256,b.mimeType,b.actor,assetStorage,b.assetKind,b.tags,b.derivedFromAssetVersionIds)); } catch(e) { const code=(e as Error).message; return reply.code(code==='INVALID_ASSET_IMPORT'||code==='INVALID_ASSET_METADATA'||code==='LINEAGE_PARENT_NOT_FOUND'||code==='ASSET_IMPORT_TOO_LARGE'||code==='SHA256_MISMATCH'?400:500).send({code}); } });
-app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number } }>('/v1/director/jobs', async (request, reply) => {
+app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; idempotencyKey?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number } }>('/v1/director/jobs', async (request, reply) => {
   const body = request.body;
   if (!body?.project?.trim() || !body.scene?.trim() || !body.shot?.trim() || ![body.prompt,body.camera,body.action,body.composition,body.lighting,body.sound,body.transition].some((value) => value?.trim())) return reply.code(400).send({ code: 'INVALID_INPUT' });
-  const shotId = randomUUID();
-  const planHash = `plan:${shotId}`;
-  const requestHash = `request:${shotId}`;
-  const idempotencyKey = `director:${shotId}`;
-  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(body); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const code = (error as Error).message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
-  const job: Job = { id: randomUUID(), shotId, planHash, requestHash, state: 'awaiting_approval', createdAt: new Date().toISOString() };
+  if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== 'string') return reply.code(400).send({ code: 'INVALID_INPUT' });
+  const explicitKey = body.idempotencyKey?.trim();
+  if ((body.projectId || body.sceneId || body.shotId) && !(body.projectId && body.sceneId && body.shotId)) return reply.code(400).send({ code: 'INCOMPLETE_CATALOG_REFERENCE' });
+  const optInHeader = request.headers['x-director-idempotency'] === 'content';
+  let normalizedBody = body;
+  if (optInHeader && !explicitKey) {
+    const derivedKey = `ui:${createHash('sha256').update(canonicalJson(body)).digest('hex')}`;
+    normalizedBody = { ...body, idempotencyKey: derivedKey };
+  }
+  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const code = (error as Error).message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
+  const trimmedKey = normalizedBody.idempotencyKey?.trim() || (body.shotId ? `director:${body.shotId}` : undefined);
+  const inputShotId = body.shotId ?? null;
+  const resolvedProjectId = body.projectId || randomUUID();
+  const resolvedSceneId = body.sceneId || randomUUID();
+  const resolvedShotId = body.shotId || randomUUID();
+  const requestHash = createHash('sha256').update(canonicalJson(normalizedBody)).digest('hex');
+  const key = trimmedKey ? JSON.stringify([inputShotId, trimmedKey]) : undefined;
+  if (key) {
+    const prior = directorJobsByKey.get(key);
+    if (prior) {
+      if (prior.requestHash !== requestHash) return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' });
+      const currentJob = jobs.get(prior.jobId);
+      return reply.code(201).send({ jobId: prior.jobId, projectId: prior.projectId, sceneId: prior.sceneId, shotId: prior.shotId, state: currentJob?.state ?? prior.state, planHash: prior.planHash, replayed: true, project: body.project, scene: body.scene, shot: body.shot });
+    }
+  }
+  const jobId = randomUUID();
+  const job: Job = { id: jobId, shotId: resolvedShotId, planHash: `plan:${jobId}`, requestHash, state: 'awaiting_approval', createdAt: new Date().toISOString() };
   jobs.set(job.id, job);
-  return reply.code(201).send({ jobId: job.id, shotId, state: job.state, project: body.project, scene: body.scene, shot: body.shot });
+  if (key) directorJobsByKey.set(key, { jobId: job.id, state: job.state, planHash: job.planHash, requestHash, projectId: resolvedProjectId, sceneId: resolvedSceneId, shotId: resolvedShotId });
+  return reply.code(201).send({ jobId: job.id, projectId: resolvedProjectId, sceneId: resolvedSceneId, shotId: resolvedShotId, state: job.state, planHash: job.planHash, replayed: false, project: body.project, scene: body.scene, shot: body.shot });
 });
 app.post<{ Body: { nodeId?: string; instanceId: string; capabilities: Record<string, unknown> } }>('/v1/nodes/register', async (request, reply) => { if (!nodes) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); try { return await nodes.register(request.body); } catch (e) { return reply.code(409).send({ code:(e as Error).message }); } });
 app.get('/v1/nodes', async (_request, reply) => { if (!nodes || !('list' in nodes)) return reply.code(501).send({ code:'NODE_STORAGE_UNAVAILABLE' }); return { nodes: await (nodes as any).list() }; });
