@@ -4,6 +4,7 @@ import { HttpExecutionHooks } from './http-hooks.js';
 import { LlamaCompletionExecutor, ComfyPromptExecutor, ComfyH3RefModExecutor, ComfyWorkbenchExecutor } from '@qwendirector/workflow-adapters/executors';
 import { injectH3Inputs } from '@qwendirector/workflow-adapters/h3-profile';
 import { comfyReferenceUploadTarget, uploadComfyReference } from '@qwendirector/workflow-adapters/comfy-upload';
+import { applyImageExecution, type ImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import { resolveWorkbenchPrompt } from './workbench-prompt.js';
 import { cleanupComfyAttemptInputs } from './comfy-input-cleanup.js';
 import { probeComfyInventory, h3FamilyHintFromClasses } from './comfy-inventory.js';
@@ -86,6 +87,8 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
       if (workbenchKind) {
         if (!['actor','scene','prop','layout','image-edit','image-generate','refmod-create'].includes(workbenchKind)) throw new Error('INVALID_WORKBENCH_KIND');
         const graph = structuredClone(profile.graph) as Record<string, any>;
+        const imageExecution = job.plan?.imageExecution as ImageExecution | undefined;
+        if (imageExecution !== undefined) applyImageExecution(graph, imageExecution);
         const refmodCreator = workbenchKind === 'refmod-create' ? Object.entries(graph).find(([, node]) => node?.class_type === 'H3RefModCreateFromFolder') : undefined;
         if (workbenchKind === 'refmod-create') {
           const referencesToStage = references.filter((reference) => (reference.type ?? 'image') === 'image');
@@ -111,8 +114,8 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
           if (node?.class_type === 'TextGenerate') node.inputs = { ...node.inputs, prompt: String(job.plan?.prompt ?? '') };
           if (node?.class_type === 'H3RefModCreateFromFolder' && workbenchKind === 'refmod-create') node.inputs = { ...node.inputs, description: String(job.plan?.prompt ?? '') };
           if (node?.class_type === 'SaveImage' || node?.class_type === 'SaveImageAdvanced') node.inputs = { ...node.inputs, filename_prefix: `qwendirector/${job.jobId}` };
-          if (workbenchKind === 'image-generate' && node?.class_type === 'EmptyLatentImage') node.inputs = { ...node.inputs, width: Number(job.plan?.width ?? node.inputs.width), height: Number(job.plan?.height ?? node.inputs.height) };
-          if (workbenchKind === 'image-generate' && node?.class_type === 'KSampler' && typeof job.plan?.seed === 'number') node.inputs = { ...node.inputs, seed: job.plan.seed };
+          if (imageExecution === undefined && workbenchKind === 'image-generate' && node?.class_type === 'EmptyLatentImage') node.inputs = { ...node.inputs, width: Number(job.plan?.width ?? node.inputs.width), height: Number(job.plan?.height ?? node.inputs.height) };
+          if (imageExecution === undefined && workbenchKind === 'image-generate' && node?.class_type === 'KSampler' && typeof job.plan?.seed === 'number') node.inputs = { ...node.inputs, seed: job.plan.seed };
         }
         executionStarted = true;
         await execute(ctx, new ComfyWorkbenchExecutor(comfyUrl, graph, workbenchKind, profile.boundary?.outputBindings), executionHooks);
@@ -158,7 +161,7 @@ async function publishInventory(): Promise<void> {
     if (!inventory) currentComfyProbeId = undefined;
     const classes = inventory?.classes ?? [];
     const capabilities = {
-      bootId, modalities: ['text', 'image', 'video', 'audio'], adapters: ['llama.cpp', 'comfyui'],
+      bootId, imageExecutionVersion: 1, modalities: ['text', 'image', 'video', 'audio'], adapters: ['llama.cpp', 'comfyui'],
       h3: h3FamilyHintFromClasses(classes), optimizationNodes: optimizationNodes.filter(name => classes.includes(name)),
       comfyInventory: inventory,
     };

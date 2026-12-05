@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import ImageExecutionSummary from './components/ImageExecutionSummary.vue';
+import type { ImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import WorkflowWizard from './components/WorkflowWizard.vue';
 import AssetWorkbench from './components/AssetWorkbench.vue';
 import PlannerAssist from './components/PlannerAssist.vue';
@@ -31,7 +33,7 @@ const h3EventPlan = computed<H3EventPlan | null>(() => {
 });
 const h3EventCausalityReview = computed(() => h3EventPlan.value ? reviewH3EventCausality(h3EventPlan.value) : null);
 const h3EventPlanError = computed(() => h3EventPlanEnabled.value && !h3EventPlan.value ? 'События должны непрерывно покрывать весь шот кадрами 0…N, каждое длится минимум 5 кадров и содержит действие и видимое конечное состояние.' : '');
-const adapterId = ref('llama.cpp'); const width = ref(1280); const height = ref(720); const durationSeconds = ref(5); const seed = ref<number | undefined>(); const workflowJson = ref(''); const workflowWorkbenchKind = ref<string>(); const workflowOutputBindings = ref<Record<string,string>>({});
+const adapterId = ref('llama.cpp'); const width = ref(1280); const height = ref(720); const durationSeconds = ref(5); const seed = ref<number | ''>(); const workflowJson = ref(''); const workflowWorkbenchKind = ref<string>(); const workflowOutputBindings = ref<Record<string,string>>({});
 const retryBudget = ref(1);
 const h3Length = computed(() => alignMiniMaxH3Frames(Math.max(124, Math.round((Number(durationSeconds.value) || 0) * 24))));
 watch(h3Length, (next, previous) => { const last=h3Events.value.at(-1); if (h3EventPlanEnabled.value && last?.endFrame === previous) last.endFrame=next; });
@@ -44,7 +46,7 @@ const shot = ref('Shot 01');
 const status = ref('idle');
 const result = ref('');
 const plannerDecision = ref<{ sections: Record<string, string>; continuityAudit: PlannerContinuityAudit; continuityContext?: PlannerContinuityContext; continuityContextHash?: string; decisionHash: string; sessionId: string; provenance: { source: string; model?: string; toolsUsed?: string[]; createdAt: string } } | null>(null);
-const job = ref<{ id: string; planHash: string } | null>(null);
+const job = ref<{ id: string; planHash: string; imageKind?: boolean; imageExecution?: ImageExecution } | null>(null);
 const timeline = ref<any[]>([]);
 const directorTimeline = ref<DirectorTimelinePlan | null>(null);
 const projectId = ref('');
@@ -103,6 +105,12 @@ const activeWorkflowClasses = computed(() => {
   if (graph) return Object.values(graph).map((node: any) => node?.class_type).filter((value): value is string => typeof value === 'string');
   try { return Object.values(JSON.parse(workflowJson.value) as Record<string, any>).map((node) => node?.class_type).filter((value): value is string => typeof value === 'string'); }
   catch { return []; }
+});
+const imageKind = computed(() => {
+  if (adapterId.value !== 'comfyui') return;
+  if (activeWorkbenchKind.value) return ['image-generate','image-edit'].includes(activeWorkbenchKind.value) ? activeWorkbenchKind.value : undefined;
+  const classes = activeWorkflowClasses.value;
+  if (classes.includes('TextEncodeQwenImage21') && classes.includes('SaveImageAdvanced')) return classes.includes('LoadImage') ? 'image-edit' : 'image-generate';
 });
 const activeEngineLabel = computed(() => {
   if (adapterId.value !== 'comfyui') return adapterId.value;
@@ -164,14 +172,12 @@ const visibleStatus = computed(() => statusLabels[status.value] ?? status.value)
 const selectedProfileId = ref('');
 const preflightQualityHint = ref('');
 const preflightOptimizationNodes = ref<string[]>([]);
+const imageWidth = ref<number | ''>();
+const imageHeight = ref<number | ''>();
+const imagePlanError = ref('');
 watch(selectedProfileId, () => {
   preflightQualityHint.value = ''; preflightOptimizationNodes.value = [];
-  const profile = workflowProfiles.value.find((item) => item.id === selectedProfileId.value);
-  if (profile?.reference_bindings?.workbenchKind !== 'image-generate') return;
-  const latent = Object.values(profile.graph).find((node: any) => node?.class_type === 'EmptyLatentImage') as any;
-  if (Number.isFinite(Number(latent?.inputs?.width)) && Number.isFinite(Number(latent?.inputs?.height))) {
-    width.value = Number(latent.inputs.width); height.value = Number(latent.inputs.height);
-  }
+  imageWidth.value = undefined; imageHeight.value = undefined;
 });
 watch(adapterId, () => { preflightQualityHint.value = ''; preflightOptimizationNodes.value = []; });
 const selectedProfileIsTurbo = computed(() => { const profile = workflowProfiles.value.find((item) => item.id === selectedProfileId.value); return Object.values(profile?.graph ?? {}).some((node: any) => node?.class_type === 'LoraLoaderModelOnly' && String(node?.inputs?.lora_name ?? '').toLowerCase().includes('turbo')); });
@@ -355,6 +361,7 @@ function mediaReference(asset: any, role?: string) {
 
 async function createJob() {
   if (h3EventPlanError.value && activeH3Workflow.value) { result.value = h3EventPlanError.value; status.value = 'error'; return; }
+  imagePlanError.value = '';
   status.value = 'submitting';
   result.value = '';
   try {
@@ -368,7 +375,7 @@ async function createJob() {
       const asset = assetsById.get(id);
       return asset ? [mediaReference(asset)] : [];
     });
-    const references = adapterId.value === 'comfyui' && activeWorkbenchKind.value === 'image-edit'
+    const references = imageKind.value === 'image-edit'
       ? compactImageEditReferences(selectedReferencesForJob)
       : selectedReferencesForJob;
     let workflow: Record<string, unknown> | undefined;
@@ -376,7 +383,7 @@ async function createJob() {
       const profile = workflowProfiles.value.find((item) => item.id === selectedProfileId.value);
       try { workflow = profile?.graph ?? JSON.parse(workflowJson.value); } catch { result.value = 'Invalid workflow JSON'; status.value = 'error'; return; }
       const classes = Object.values(workflow).map((node: any) => node?.class_type);
-      const workbenchKind = profile?.reference_bindings?.workbenchKind;
+      const workbenchKind = imageKind.value ?? activeWorkbenchKind.value;
       if (workbenchKind === 'image-edit') {
         if (classes.filter((value) => value === 'TextEncodeQwenImage21').length !== 1 || classes.filter((value) => value === 'SaveImageAdvanced').length !== 1 || !classes.includes('LoadImage')) { result.value = 'Qwen Image workflow has an invalid image-edit boundary'; status.value = 'error'; return; }
       } else if (workbenchKind === 'image-generate') {
@@ -406,11 +413,26 @@ async function createJob() {
     if (inferredWorkbenchKind === 'image-generate' && !references.some((reference) => reference.type === 'image') && /\bPicture\s+\d+\b/i.test([prompt.value, action.value, composition.value].join('\n'))) { result.value = 'В промпте указаны Picture 1/2, но изображения не прикреплены. Выберите реальные референсы и профиль image-edit.'; status.value = 'error'; return; }
     if (inferredWorkbenchKind === 'image-generate' && references.length) { result.value = 'Qwen Image text-to-image uses no input images. Clear selected Media Pool references first.'; status.value = 'error'; return; }
     const resolvedWorkbenchKind = selectedProfile?.reference_bindings?.workbenchKind ?? workflowWorkbenchKind.value ?? inferredWorkbenchKind;
+    const submittedImageKind = imageKind.value;
     const workflowReferenceBindings = adapterId.value === 'comfyui' ? { ...(['fl2va-i2v','i2va-i2v'].includes(selectedProfile?.boundary?.mode ?? '') ? { mode: selectedProfile?.boundary?.mode } : {}), imageNodeIds: imageNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), audioNodeIds: audioNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), videoNodeIds: videoNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), ...(resolvedWorkbenchKind ? { workbenchKind: resolvedWorkbenchKind, ...(Object.keys(workflowOutputBindings.value).length ? { outputBindings: workflowOutputBindings.value } : {}) } : {}) } : undefined;
     const currentSections = { prompt: prompt.value, camera: camera.value, action: action.value, composition: composition.value, lighting: lighting.value, sound: sound.value, music: music.value, transition: transition.value };
     const appliedPlannerDecision = plannerDecision.value && Object.keys(currentSections).every((key) => currentSections[key as keyof typeof currentSections] === plannerDecision.value?.sections[key]) ? { decisionHash: plannerDecision.value.decisionHash, sessionId: plannerDecision.value.sessionId, continuityAudit: plannerDecision.value.continuityAudit, continuityContext: plannerDecision.value.continuityContext, continuityContextHash: plannerDecision.value.continuityContextHash, provenance: plannerDecision.value.provenance } : undefined;
-    const response = await fetch('/v1/director/jobs', { method: 'POST', headers: {'content-type':'application/json','x-director-idempotency':'content'}, body: JSON.stringify({ project: project.value, scene: scene.value, shot: shot.value, projectId: projectId.value || undefined, sceneId: selectedSceneId.value || undefined, shotId: selectedShotId.value || undefined, ...currentSections, ...(activeH3Workflow.value && h3EventPlan.value ? { eventPlan:h3EventPlan.value } : {}), ...(appliedPlannerDecision ? { plannerDecision: appliedPlannerDecision } : {}), references, adapterId: adapterId.value, width: width.value, height: height.value, length: activeH3Workflow.value ? h3Length.value : undefined, seed: seed.value, workflow, workflowProfileId: selectedProfileId.value || undefined, workflowProfileName: workflowProfiles.value.find((item) => item.id === selectedProfileId.value)?.name, workflowReferenceBindings }) });
+    const response = await fetch('/v1/director/jobs', { method: 'POST', headers: {'content-type':'application/json','x-director-idempotency':'content'}, body: JSON.stringify({ project: project.value, scene: scene.value, shot: shot.value, projectId: projectId.value || undefined, sceneId: selectedSceneId.value || undefined, shotId: selectedShotId.value || undefined, ...currentSections, ...(activeH3Workflow.value && h3EventPlan.value ? { eventPlan:h3EventPlan.value } : {}), ...(appliedPlannerDecision ? { plannerDecision: appliedPlannerDecision } : {}), references, adapterId: adapterId.value, width: submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageWidth.value || undefined : width.value, height: submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageHeight.value || undefined : height.value, length: activeH3Workflow.value ? h3Length.value : undefined, seed: submittedImageKind && typeof seed.value === 'number' ? seed.value : undefined, workflow, workflowProfileId: selectedProfileId.value || undefined, workflowProfileName: workflowProfiles.value.find((item) => item.id === selectedProfileId.value)?.name, workflowReferenceBindings }) });
     const payload = await response.json();
+    if (!response.ok && typeof payload.code === 'string' && payload.code.startsWith('IMAGE_EXECUTION_')) {
+      const reasons: Record<string,string> = {
+        IMAGE_EXECUTION_AMBIGUOUS_SAMPLER: 'Граф не определяет единственный семплер итогового изображения.',
+        IMAGE_EXECUTION_LINKED_SEED: 'Seed задаёт связанный узел. Очистите поле seed или измените профиль.',
+        IMAGE_EXECUTION_INVALID_SEED: 'Seed должен быть целым числом от 0 до 9007199254740991.',
+        IMAGE_EXECUTION_INVALID_SIZE: 'Ширина и высота должны быть положительными целыми числами.',
+        IMAGE_EXECUTION_LINKED_SIZE: 'Размер задаёт связанный узел. Измените параметры в профиле.',
+        IMAGE_EXECUTION_UNKNOWN_CANVAS: 'Невозможно однозначно определить холст для заданного размера.',
+      };
+      imagePlanError.value = reasons[payload.code] ?? payload.code;
+      result.value = payload.code;
+      status.value = 'error';
+      return;
+    }
     if (!response.ok && ['PLANNER_CONTEXT_STALE','PLANNER_CONTEXT_HASH_REQUIRED'].includes(payload.code)) {
       plannerDecision.value = null;
       result.value = 'Контекст шота изменился после планирования: порядок, brief, длительность, references или монтажные данные. Запустите Director ещё раз, чтобы получить свежую проверку стыка.';
@@ -424,7 +446,7 @@ async function createJob() {
       return;
     }
     result.value = JSON.stringify(payload, null, 2);
-    if (response.ok) { job.value = { id: payload.jobId, planHash: payload.planHash }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
+    if (response.ok) { job.value = { id: payload.jobId, planHash: payload.planHash, imageKind: Boolean(submittedImageKind), imageExecution: payload.imageExecution }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
     status.value = response.ok ? 'awaiting approval' : 'error';
   } catch (error) { result.value = String(error); status.value = 'error'; }
 }
@@ -738,6 +760,7 @@ async function watchJob() {
           <div class="uk-text-small uk-text-muted uk-margin-small-top"><span v-if="item.attempt_state">Попытка: {{ jobStateLabel(item.attempt_state) }}</span><span v-if="item.adapter_id"> · {{ item.adapter_id }}</span><span v-if="item.heartbeat_seq !== undefined"> · heartbeat {{ item.heartbeat_seq }}</span><span v-if="item.lease_expires_at"> · {{ leaseLabel(item.lease_expires_at) }}</span></div>
           <div v-if="item.error_detail" class="uk-text-danger uk-text-small uk-margin-small-top">{{ item.error_detail.slice(0, 120) }}</div>
           <div v-if="item.state === 'reconciling'" class="uk-alert-warning uk-padding-small uk-text-small" role="alert">Результат внешнего запуска неизвестен. Сверьте attempt в ComfyUI. Успех можно зафиксировать только с AssetVersion выходов и совпадающими SHA-256/MIME.</div>
+          <ImageExecutionSummary v-if="item.state === 'awaiting_approval' && ['image-edit','image-generate'].includes(item.workbench_kind)" :snapshot="item.image_execution" />
           <!-- Routing audit block: shown only for queued/awaiting ComfyUI jobs when detail is selected -->
           <div v-if="selectedJobId === item.id && item.adapter_id === 'comfyui' && ['queued','awaiting_approval'].includes(item.state)" class="routing-audit uk-margin-small-top">
             <div v-if="routingLoading" class="uk-text-small uk-text-muted">Загружаем маршрутизацию…</div>
@@ -851,8 +874,12 @@ async function watchJob() {
       <section v-if="editorTab === 'generation'" class="editor-panel"><div class="director-intro"><div><h2>Параметры генерации</h2><p>Технические параметры для текущего шота.</p></div><span class="runtime-state" :class="comfyStatus.cls">{{ comfyStatus.label }}</span></div>
       <div class="uk-grid-small uk-child-width-1-4@s uk-margin-top" uk-grid>
         <label>Исполнитель<select v-model="adapterId" class="uk-select uk-margin-small-top"><option value="llama.cpp">llama.cpp</option><option value="comfyui">ComfyUI workflow</option></select></label>
-        <label>Ширина<input v-model.number="width" type="number" min="64" class="uk-input uk-margin-small-top"></label>
-        <label>Высота<input v-model.number="height" type="number" min="64" class="uk-input uk-margin-small-top"></label>
+        <label v-if="imageKind">Seed изображения<input v-model.number="seed" type="number" min="0" max="9007199254740991" step="1" placeholder="Из профиля" class="uk-input uk-margin-small-top"></label>
+        <span v-if="imageKind === 'image-edit'" class="uk-text-small">Холст задаёт граф редактирования.</span>
+        <label v-if="imageKind === 'image-generate'">Ширина<input v-model.number="imageWidth" type="number" min="1" step="1" placeholder="Из графа" class="uk-input uk-margin-small-top"></label>
+        <label v-else-if="imageKind !== 'image-edit'">Ширина<input v-model.number="width" type="number" min="64" class="uk-input uk-margin-small-top"></label>
+        <label v-if="imageKind === 'image-generate'">Высота<input v-model.number="imageHeight" type="number" min="1" step="1" placeholder="Из графа" class="uk-input uk-margin-small-top"></label>
+        <label v-else-if="imageKind !== 'image-edit'">Высота<input v-model.number="height" type="number" min="64" class="uk-input uk-margin-small-top"></label>
         <label v-if="activeH3Workflow">Длительность, сек.<input v-model.number="durationSeconds" type="number" min="0.1" step="0.1" class="uk-input uk-margin-small-top"><span class="uk-text-small uk-text-muted">{{ h3Length }} кадров при 24 fps</span><span v-if="comfyVramSummary" class="uk-display-block uk-text-small uk-text-muted">VRAM сейчас: {{ comfyVramSummary }}. Снимок, не прогноз пикового расхода.</span><span v-if="h3MemoryWarning" class="uk-display-block uk-text-warning uk-text-small">Длинный H3-шот. Перед утверждением проверьте свободную VRAM.</span></label>
       </div>
       <label v-if="adapterId === 'comfyui'" class="uk-display-block uk-margin-top">Профиль workflow<select v-model="selectedProfileId" class="uk-select uk-margin-small-top" @change="loadProfileRevisions"><option value="">Ручной workflow</option><option v-for="profile in workflowProfiles" :key="profile.id" :value="profile.id">{{ profile.name }} · {{ profileModelLabel(profile) }}</option></select></label><div v-if="adapterId === 'comfyui' && selectedProfileIsTurbo" class="uk-text-warning uk-text-small uk-margin-small-top">Turbo 4-step экономит VRAM, но может снизить детализацию — используйте как draft, пока не сравнили 8-step quality-профиль.</div>
@@ -860,6 +887,8 @@ async function watchJob() {
       <details v-if="adapterId === 'comfyui'" class="studio-advanced uk-margin-top"><summary>Расширенные настройки workflow</summary><details class="studio-revisions uk-margin-top"><summary>Профили и кандидаты · {{ workflowProfileCandidates.length }}</summary><article v-for="profile in workflowProfileCandidates" :key="profile.id" class="uk-margin-small-top"><strong>{{ profile.name }}</strong><span class="uk-text-small"> · {{ profile.active ? 'активен' : 'кандидат' }} · r{{ profile.revision }} · {{ profileModelLabel(profile) }}</span><div class="uk-margin-small-top"><button type="button" class="uk-button uk-button-text" @click="testWorkflowProfileCandidate(profile)">Проверить live schema</button><button v-if="!profile.active" type="button" class="uk-button uk-button-text" @click="profile.reference_bindings?.workbenchKind ? activateWorkbenchProfile(profile) : activateProfileRevision(profile.revision, profile.id)">Активировать</button></div></article><p v-if="!workflowProfileCandidates.length" class="uk-text-small uk-text-muted">Пока нет сохранённых workflow profiles.</p></details><label class="uk-display-block uk-margin-top">Workflow JSON<textarea v-model="workflowJson" class="uk-textarea uk-margin-small-top" rows="5" placeholder="API-format graph with MiniMaxH3ReferenceToVideo"></textarea></label><label class="uk-button uk-button-default uk-margin-small-top">Импортировать JSON из файла<input type="file" accept="application/json,.json" class="uk-hidden" @change="importWorkflowJson"></label><p class="uk-text-small uk-text-muted uk-margin-small-top">Импорт только заполняет редактор. Профиль появится в каталоге после сохранения и проверки.</p><div v-if="selectedProfileId && profileRevisions.length" class="studio-revisions uk-margin-top"><strong>История ревизий</strong><div v-for="revision in profileRevisions" :key="revision.revision" class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-top"><span>r{{ revision.revision }} · <code>{{ revision.graph_hash.slice(0, 12) }}</code></span><button type="button" class="uk-button uk-button-text" @click="activateProfileRevision(revision.revision)">Активировать</button></div></div><div class="uk-grid-small uk-child-width-1-2@s uk-margin-top" uk-grid><label>Название профиля<input v-model="profileName" class="uk-input uk-margin-small-top"></label><div class="uk-flex uk-flex-bottom"><button type="button" class="uk-button uk-button-default" :disabled="!workflowJson.trim()" @click="saveWorkflowProfile">Сохранить профиль</button></div></div><div class="uk-grid-small uk-child-width-1-2@s uk-margin-top" uk-grid><label>Image node IDs<input v-model="imageNodeIds" class="uk-input uk-margin-small-top" placeholder="7,8,9"></label><label>Audio node IDs<input v-model="audioNodeIds" class="uk-input uk-margin-small-top" placeholder="10,11"></label><label>Video node IDs<input v-model="videoNodeIds" class="uk-input uk-margin-small-top" placeholder="12,13"></label></div></details>
       </section>
       <footer class="editor-footer"><div><span class="studio-status" role="status"><span class="status-dot"></span>{{ visibleStatus }}</span><small v-if="adapterId === 'comfyui' && comfyOnline === false">Последняя проверка показала, что ComfyUI недоступен.</small></div><button class="uk-button uk-button-primary" :disabled="!prompt.trim() || status === 'submitting' || (adapterId === 'comfyui' && comfyOnline === false)">{{ status === 'submitting' ? 'Подготавливаем…' : 'Подготовить задачу' }}</button></footer>
+      <p v-if="imagePlanError && status === 'error'" role="alert">{{ imagePlanError }}</p>
+      <ImageExecutionSummary v-if="job?.imageKind && status === 'awaiting approval'" :snapshot="job.imageExecution" />
       <label v-if="job && status === 'awaiting approval'" class="uk-display-inline-block uk-margin-top uk-margin-left">Повторы после ошибки<input v-model.number="retryBudget" type="number" min="0" max="10" step="1" class="uk-input uk-form-small studio-retry-input"></label><button v-if="job && status === 'awaiting approval'" type="button" class="uk-button uk-button-secondary uk-margin-top uk-margin-left" @click="approveJob">Утвердить</button>
       <details v-if="result" class="studio-technical uk-margin-top"><summary>Технические сведения</summary><pre class="uk-margin-small-top">{{ result }}</pre></details>
       <div v-if="resultPayload?.assets?.length" class="uk-card uk-card-secondary uk-card-body uk-margin-top"><strong>Выберите финальный дубль</strong><div v-for="asset in resultPayload.assets" :key="asset.id" class="uk-margin-small-top"><button type="button" class="uk-button uk-button-text" @click="previewAssetVersion(asset)">{{ asset.logicalName }} · {{ asset.mimeType }}</button><button type="button" class="uk-button uk-button-default uk-margin-small-left" @click="selectFinalTake(resultPayload.job_id, asset.id)">{{ resultPayload.selected_asset_version_id === asset.id ? 'Выбран' : 'Выбрать' }}</button><div class="uk-text-small uk-text-muted"><code>{{ asset.sha256?.slice(0, 16) }}</code> · источник {{ asset.provenance?.source || asset.provenance?.adapter || 'зафиксирован' }}</div></div><div v-if="resultPayload.selected_asset_version_id" class="uk-margin-small-top">Выбранная версия: {{ resultPayload.selected_asset_version_id }}</div><div v-if="previewUrl && previewAsset" class="uk-margin-top"><video v-if="previewAsset.mimeType?.startsWith('video/')" class="uk-width-1-1" controls playsinline :src="previewUrl"></video><audio v-else-if="previewAsset.mimeType?.startsWith('audio/')" controls class="uk-width-1-1" :src="previewUrl"></audio><img v-else-if="previewAsset.mimeType?.startsWith('image/')" class="uk-width-1-1" :src="previewUrl" :alt="previewAsset.logicalName"><a class="uk-button uk-button-default uk-margin-small-top" :href="previewUrl" :download="previewAsset.logicalName">Скачать ассет</a></div></div>
