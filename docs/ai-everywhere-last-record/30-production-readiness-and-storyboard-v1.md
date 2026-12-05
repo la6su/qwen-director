@@ -1,5 +1,7 @@
 # Производственная точка и storyboard anchors v1
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 **Сверено:** 2026-11-17. **Текущий этап:** первая storyboard-кандидатура и два character portraits сгенерированы; пользователь принял оба portrait anchors, а shop frame требует улучшения и не locked. H3 video outputs, полная storyboard-покрывающая серия и выбранные локации ещё не получены. Этот документ переводит `05`/`08` в исполнимую структуру и не объявляет сценарий или локации locked.
 
 ## Актуальный источник и runtime
@@ -27,7 +29,7 @@
 
 ### Unified shop space — architectural reference candidate
 
-По просьбе пользователя подготовлен самостоятельный лист [`record-shop-spatial-lock-v1.svg`](../../references/visual/last-record/production-design/record-shop-spatial-lock-v1.svg) и PNG. Он связывает в одной fictional географии top-down интерьерный план, южный фасад, основной interior section и две монтажные оси. Рабочая схема: две display windows + центральная стеклянная дверь; длинный центральный aisle; четыре низких bins; wall shelves; один rear counter и один deck на его восточном конце; bike снаружи рядом с фасадом. Ночные источники: основной потолочный свет выключен, небольшой warm practical у deck, улица почти чёрная. Габариты 4.8×9.2 м — условная production-design оценка, не факт о реальном здании.
+По просьбе пользователя подготовлен самостоятельный лист `references/visual/last-record/production-design/record-shop-spatial-lock-v1.svg` и PNG. Он связывает в одной fictional географии top-down интерьерный план, южный фасад, основной interior section и две монтажные оси. Рабочая схема: две display windows + центральная стеклянная дверь; длинный центральный aisle; четыре низких bins; wall shelves; один rear counter и один deck на его восточном конце; bike снаружи рядом с фасадом. Ночные источники: основной потолочный свет выключен, небольшой warm practical у deck, улица почти чёрная. Габариты 4.8×9.2 м — условная production-design оценка, не факт о реальном здании.
 
 Basis: Nick-D interior photo для логики прохода/рядов и ночная Sister Ray storefront photo только для пропорции стеклянного фасада. Это две отдельные research photos, сведённые в собственный вымышленный дизайн; ни точный Rough Trade/Sister Ray plan/brand, ни чужие обложки не копируются. Дизайн пока рабочий candidate, но он становится единственным пространственным контрактом для следующих S01/S03 кадрирований до пользовательской правки.
 

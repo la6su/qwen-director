@@ -1,5 +1,7 @@
 # THE LAST RECORD — production handoff и живой QC-журнал
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 Текущий статус на 2026-11-16: **творческое направление пересматривается после полного отказа пользователя от предыдущего сценария**. Ни один QD-selected trim не является пользовательским picture lock; пользователь готовит shortlist, и монтажная карта должна быть пересобрана по нему. Новые генерации пока не запускать. Ниже сохранён исторический журнал jobs, QC и lineage, а не актуальное задание на съёмку: упоминания эфира, проектора, мастерской, тележки, отдельных sleeves и производных от них сцен не являются каноном и не должны попадать в prompts автоматически.
 
 ### ARCHIVE / НЕ ИСПОЛЬЗОВАТЬ АВТОМАТИЧЕСКИ · LR-012-01 · проектор
@@ -337,7 +339,7 @@ Job `2c69a304-89af-483f-9f00-94683814bd6c` завершился штатно, As
 ### 2026-11-16 12:36 UTC — LR-011-01 selected OTS gesture trim
 
 - V4 H3 job `5935f46d-5eb9-4e70-b7cc-a5c0648b384f`, attempt and full source are recorded above. Read the source's full 4fps sheet and 1.25–2.2s full-resolution frames. The shop continuity matches the actual LR-L03-A7 anchor (record aisle, projection cloth, turntable island); DJ shoulder is a naturally blurred foreground figure. Hero raises an open palm toward the DJ/free deck; the open hand is plausible and artist face/wardrobe hold. Near-lens gaze aligns with DJ's OTS eye-line. A different sleeve drifts into the lower frame later in the full 5.167s source; the selected segment ends before it appears.
-- QD selected the H3 source using `/select-output`. Primary trim contains source frames `[0,36)` = 36f/1.5s action plus 30 cloned terminal frames/1.25s, total 66f/2.75s. Silent H.264 1280×720/24; SHA `1c308579a783f7f91ad63daf968b0f23ce7153bf248811780c0df7a011c5173d`; AssetVersion `469d213c-ecbc-4168-8d08-108b49a4103c`, direct parent source `06f1198c-b00b-49c4-a5f2-c1258e96ce99`. Full selected contact sheet reviewed; no late unwanted sleeve. Imported to CAS and attached to Project. A 48f/2.0s derivative `4e230b6f-f976-4d37-89c2-96c82405b71d` remains an alternate; project title/duration points to selected 66f trim.
+- QD selected the H3 source using `/select-output`. Primary trim contains source frames `0,36)` = 36f/1.5s action plus 30 cloned terminal frames/1.25s, total 66f/2.75s. Silent H.264 1280×720/24; SHA `1c308579a783f7f91ad63daf968b0f23ce7153bf248811780c0df7a011c5173d`; AssetVersion `469d213c-ecbc-4168-8d08-108b49a4103c`, direct parent source `06f1198c-b00b-49c4-a5f2-c1258e96ce99`. Full selected contact sheet reviewed; no late unwanted sleeve. Imported to CAS and attached to Project. A 48f/2.0s derivative `4e230b6f-f976-4d37-89c2-96c82405b71d` remains an alternate; project title/duration points to selected 66f trim.
 - Selected frame is a deliberate OTS eyeline, not a claim of lip-sync or confirmed gaze targeting beyond composition. Shot map: 011-01 70.917–73.667 / 2.75s, followed by 011-02 73.667–76.517 / 2.85s; one-frame candidate reflow keeps sequence contiguous. Final cue phase and mix remain pending; no EDL.
 
 ### 2026-11-16 12:39 UTC — LR-011-02 DJ eyeline/pan job queued
@@ -459,5 +461,5 @@ Job `2c69a304-89af-483f-9f00-94683814bd6c` завершился штатно, As
 
 ### 2026-11-17 — пользователь утвердил storefront intro
 
-- Одобрено пользователем: [`The_Last_Record_Storefront.png`](../../references/visual/last-record/acts/act-1/scenes/LR-S03-arrival/generated-candidates/The_Last_Record_Storefront.png), 1672×941, SHA-256 `f78f044f47299fddcb703204d371bae59bf000bdf312937b30739a7e3b8169c5`. Импортирован в CAS штатно и прикреплён к QwenDirector Project `8dc7d22f-7e16-426c-b5f8-f897edb692b5` как reference AssetVersion `318def94-a89c-4b75-bb34-6fff230eeb45`; API readback подтвердил связь, project catalog теперь показывает 47 связанных ассетов. Источник оставлен без изменений.
+- Одобрено пользователем: [`The_Last_Record_Storefront.png` (`references/visual/last-record/acts/act-1/scenes/LR-S03-arrival/generated-candidates/The_Last_Record_Storefront.png`), 1672×941, SHA-256 `f78f044f47299fddcb703204d371bae59bf000bdf312937b30739a7e3b8169c5`. Импортирован в CAS штатно и прикреплён к QwenDirector Project `8dc7d22f-7e16-426c-b5f8-f897edb692b5` как reference AssetVersion `318def94-a89c-4b75-bb34-6fff230eeb45`; API readback подтвердил связь, project catalog теперь показывает 47 связанных ассетов. Источник оставлен без изменений.
 - В финальном дизайне остаются фасад, читаемая объёмная вывеска и наклейки на велостойках у входа. Наружные poster stands исключены по решению пользователя. Предыдущие фасадные композиты и незавершённые эксперименты Codex — только unselected/historical, не использовать в downstream generation.
