@@ -1,5 +1,7 @@
 # MiniMax H3 Fun ControlNet Union 2.0 — локальная интеграция
 
+Пути к локальным материалам указаны от корня проекта. Эти файлы хранятся отдельно от репозитория.
+
 Обновлено: 2026-11-17. Назначение — отдельный экспериментальный QwenDirector workflow для локального video-to-video управления структурой кадра. Это не production-lock и не подтверждение визуального качества.
 
 ## Источник и ограничения
@@ -43,7 +45,7 @@
 - QC ControlNet output: просмотрен contact sheet всех 124 кадров, 21 кадр с интервалом около 0.25 s, финальные 14 кадров и crop source/output. В baseline и ControlNet сохранены один райдер/велосипед, screen direction и общая фасадная география; на просмотренных contact sheets не найдено явного второго райдера или большого spatial break. Надпись DURA ACE не становится читаемой. Ни один из двух тестовых выходов не выбран для cut.
 - Вывод: end-to-end загрузка и применение контрольной ветки подтверждены нодами и matched A/B, но **видимый выигрыш небольшой** и этим тестом не доказано превосходство для других сцен/типов контроля. Пара файлов — техпруф, не production take; этот уже пройденный райд не генерировать повторно для монтажа.
 
-Визуальные материалы: [matched A/B, 11 синхронных кадров](qc/controlnet-ab-samples.png), [крупный crop одного sync frame](qc/controlnet-ab-frame-060.png), [124-кадровые contact sheets ControlNet](qc/controlnet-all-124-frames.png) и [baseline](qc/controlnet-baseline-all-124-frames.png).
+Метрики и выводы приведены в [отчёте о сравнении](qc/controlnet-ab-report.md). Локальные материалы: matched A/B, 11 синхронных кадров (`docs/ai-everywhere-last-record/qc/controlnet-ab-samples.png`), крупный crop одного sync frame (`docs/ai-everywhere-last-record/qc/controlnet-ab-frame-060.png`), 124-кадровые contact sheets ControlNet (`docs/ai-everywhere-last-record/qc/controlnet-all-124-frames.png`) и baseline (`docs/ai-everywhere-last-record/qc/controlnet-baseline-all-124-frames.png`).
 
 Workflow не отправлялся прямым вызовом в ComfyUI. Не повторять job с raw Alibaba checkpoint и не считать test output выбранным монтажным кадром. Перед использованием на любом другом сюжетном шоте подобрать уже осмысленный source-motion plate и определить измеримую задачу (например, удержание геометрии/движения); затем повторить profile preflight и review полного результата. Работа над интернет-обложками магазина отложена по текущему указанию пользователя.
 
