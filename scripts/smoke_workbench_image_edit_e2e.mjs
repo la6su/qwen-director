@@ -10,6 +10,7 @@ import pg from 'pg';
 import { canonicalJson } from '../apps/api/src/pg-jobs.ts';
 import { comfyReferenceUploadTarget } from '../packages/workflow-adapters/src/comfy-upload.ts';
 
+const tamperPlan = process.argv.includes('--tamper-plan');
 const restartAfterSubmit = process.argv.includes('--restart-after-submit');
 const naturalLease = process.argv.includes('--natural-lease');
 if (naturalLease && !restartAfterSubmit) throw new Error('--natural-lease requires --restart-after-submit');
@@ -200,6 +201,7 @@ try {
   const approval = await app.inject({ method:'POST', url:`/v1/jobs/${ids.job}/approve`, payload:{ planHash:created.json().planHash, actor:'smoke-test', retryBudget:0 } });
   assert.equal(approval.statusCode,200,approval.body);
   assert.equal(approval.json().state,'queued');
+  if (tamperPlan) await pool.query("update jobs set plan_json=jsonb_set(plan_json, '{workflowProfile,graph,7,inputs,steps}', '31'::jsonb) where id=$1", [ids.job]);
 
   // A worker with the right node classes but without snapshot support must wait.
   const oldNode = randomUUID();
@@ -221,7 +223,13 @@ try {
   };
   const worker = startWorker(workerEnv);
 
-  if (restartAfterSubmit) {
+  if (tamperPlan) {
+    await waitFor(async () => (await pool.query('select state from jobs where id=$1',[ids.job])).rows[0]?.state === 'failed', 'tampered plan was not rejected');
+    assert.equal(mock.submissions.length,0);
+    const attempt = (await pool.query('select error_detail from attempts where job_id=$1',[ids.job])).rows[0];
+    assert.match(JSON.stringify(attempt.error_detail),/IMAGE_EXECUTION_PLAN_HASH_MISMATCH/);
+    console.log('OK: changed approved image plan rejected before ComfyUI submit');
+  } else if (restartAfterSubmit) {
     await waitFor(() => mock.heldHistoryResponse && !mock.heldHistoryResponse.destroyed, 'worker A did not poll the submitted backend run');
     assert.ok(firstBootId);
     assert.ok(firstProbeId);
@@ -264,6 +272,7 @@ try {
   } else if (expireAfterSubmit) {
     await waitFor(() => claimedAgain, 'worker did not return to claim after lease loss');
   }
+  if (!tamperPlan) {
   if (expireAfterSubmit || restartAfterSubmit) {
     const { rows } = await pool.query(`
       select a.id, a.state, a.error_detail, j.state as job_state,
@@ -325,6 +334,7 @@ try {
     assert.equal(stored.statusCode,200);
     assert.deepEqual(Buffer.from(stored.rawPayload),outputBytes);
     console.log('OK: approved Qwen image-edit job → ordered AssetVersion injection → mocked ComfyUI → durable CAS image manifest');
+  }
   }
 } finally {
   await Promise.all(workers.map(stopWorker));
