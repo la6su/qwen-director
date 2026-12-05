@@ -8,7 +8,7 @@ import { applyImageExecution, type ImageExecution } from '@qwendirector/workflow
 import { resolveWorkbenchPrompt } from './workbench-prompt.js';
 import { cleanupComfyAttemptInputs } from './comfy-input-cleanup.js';
 import { probeComfyInventory, h3FamilyHintFromClasses } from './comfy-inventory.js';
-import { bindWorkbenchImages } from '@qwendirector/workflow-adapters/workbench-catalog';
+import { bindWorkbenchImages, digestWorkflow } from '@qwendirector/workflow-adapters/workbench-catalog';
 
 const apiBaseUrl = process.env.QWEN_API_BASE_URL ?? 'http://127.0.0.1:4310';
 const configuredNodeId = process.env.QWEN_NODE_ID ?? 'local';
@@ -63,6 +63,7 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
     await pulseLease();
     if (job.adapterId === 'llama.cpp') { executionStarted = true; await execute(ctx, new LlamaCompletionExecutor(process.env.QWEN_LLAMA_URL ?? 'http://127.0.0.1:8081'), executionHooks); }
     else if (job.adapterId === 'comfyui') {
+      if (job.requiredCapabilities?.imageExecutionVersion === 1 && (!job.plan || digestWorkflow(job.plan) !== job.planHash)) throw new Error('IMAGE_EXECUTION_PLAN_HASH_MISMATCH');
       const profile = job.plan?.workflowProfile as any;
       if (!profile?.graph) throw new Error('MISSING_H3_WORKFLOW_PROFILE');
       const references = Array.isArray(job.plan?.references) ? job.plan.references as Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:string }> : [];
