@@ -192,7 +192,8 @@ export class ComfyPromptExecutor {
     if (entry.status?.completed === false) { await this.sampleRuntimeMemory(receipt); await new Promise((resolve)=>setTimeout(resolve,this.pollMs)); return {state:'running' as const}; }
     await this.sampleRuntimeMemory(receipt, true);
     // Retain the terminal outputs on the receipt so collect does not need to re-read /history.
-    if (entry.outputs) receipt.terminalOutputs = entry.outputs;
+    // Normalize missing outputs to an empty map to match existing collect semantics.
+    receipt.terminalOutputs = entry.outputs ?? {};
     return {state:'succeeded' as const};
   }
   async cancel(receipt: {externalRunId:string}) { await fetch(`${this.baseUrl}/interrupt`, { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({prompt_id:receipt.externalRunId}) }); }
