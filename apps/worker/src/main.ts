@@ -1,4 +1,5 @@
 import { WorkerLoop } from './loop.js';
+import { resolve as resolvePath } from 'node:path';
 import { execute } from './executor.js';
 import { HttpExecutionHooks } from './http-hooks.js';
 import { LlamaCompletionExecutor, ComfyPromptExecutor, ComfyH3RefModExecutor, ComfyWorkbenchExecutor } from '@qwendirector/workflow-adapters/executors';
@@ -8,7 +9,8 @@ import { applyImageExecution, type ImageExecution } from '@qwendirector/workflow
 import { resolveWorkbenchPrompt } from './workbench-prompt.js';
 import { cleanupComfyAttemptInputs } from './comfy-input-cleanup.js';
 import { probeComfyInventory, h3FamilyHintFromClasses } from './comfy-inventory.js';
-import { bindWorkbenchImages, digestWorkflow } from '@qwendirector/workflow-adapters/workbench-catalog';
+import { stageComfyReferenceToInput } from './comfy-input-stage.js';
+import { bindWorkbenchImages, bindWorkbenchVideos, digestWorkflow } from '@qwendirector/workflow-adapters/workbench-catalog';
 
 const apiBaseUrl = process.env.QWEN_API_BASE_URL ?? 'http://127.0.0.1:4310';
 const configuredNodeId = process.env.QWEN_NODE_ID ?? 'local';
@@ -27,6 +29,12 @@ let currentComfyProbeId: string | undefined;
 let registered = false;
 let registrationAttempted = false;
 let publishing = false;
+
+const stageComfyReference = async (comfyUrl: string, bytes: Uint8Array, filename: string, type: 'image'|'audio'|'video', subfolder: string) => {
+  const inputRoot = process.env.QWEN_COMFY_INPUT_ROOT?.trim();
+  if (inputRoot) return stageComfyReferenceToInput(inputRoot, bytes, filename, subfolder);
+  return uploadComfyReference(comfyUrl, bytes, filename, type, subfolder);
+};
 
 const apiHeaders = (): Record<string,string> => { const headers: Record<string,string> = {'content-type':'application/json'}; if (apiToken) headers.authorization=`Bearer ${apiToken}`; return headers; };
 const hooks = new HttpExecutionHooks(apiBaseUrl, apiToken);
@@ -67,26 +75,37 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
       const profile = job.plan?.workflowProfile as any;
       if (!profile?.graph) throw new Error('MISSING_H3_WORKFLOW_PROFILE');
       const references = Array.isArray(job.plan?.references) ? job.plan.references as Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:string }> : [];
-      const workbenchKind = profile.boundary?.workbenchKind as 'actor'|'scene'|'prop'|'layout'|'image-edit'|'image-generate'|'refmod-create'|undefined;
+      const workbenchKind = profile.boundary?.workbenchKind as 'actor'|'scene'|'prop'|'layout'|'image-edit'|'image-generate'|'refmod-create'|'video-enhance'|undefined;
       const refmod = profile.boundary?.mode === 'refmod-i2v';
       const uploadable = workbenchKind
         ? references.filter((reference) => reference.type !== 'audio')
         : refmod ? references.filter((reference) => reference.type !== 'audio' && ['picture','set','layout'].includes(reference.role ?? 'picture')) : references;
       const refmodStagingFolder = workbenchKind === 'refmod-create' ? `qwendirector_refmods/${ctx.attemptId}` : '';
       const uploaded = await Promise.all(uploadable.map(async (reference, index) => {
-        const assetResponse = await fetch(`${apiBaseUrl}/v1/assets/${encodeURIComponent(reference.assetVersionId)}`, { headers: apiToken ? { authorization:`Bearer ${apiToken}` } : {} });
+        let assetResponse: Response;
+        try {
+          assetResponse = await fetch(`${apiBaseUrl}/v1/assets/${encodeURIComponent(reference.assetVersionId)}`, { headers: apiToken ? { authorization:`Bearer ${apiToken}` } : {} });
+        } catch (error) {
+          throw new Error(`QD_REFERENCE_FETCH_FAILED:${reference.assetVersionId}`, { cause: error });
+        }
         if (!assetResponse.ok) throw new Error(`REFERENCE_ASSET_FETCH_${assetResponse.status}`);
-        const bytes = new Uint8Array(await assetResponse.arrayBuffer());
+        let assetBytes: ArrayBuffer;
+        try {
+          assetBytes = await assetResponse.arrayBuffer();
+        } catch (error) {
+          throw new Error(`QD_REFERENCE_STREAM_FAILED:${reference.assetVersionId}`, { cause: error });
+        }
+        const bytes = new Uint8Array(assetBytes);
         if (workbenchKind === 'refmod-create') {
           const extension = reference.filename.toLowerCase().match(/\.(png|jpe?g|webp)$/)?.[0] ?? '.png';
-          return { type: 'image', file: await uploadComfyReference(comfyUrl, bytes, `${String(index + 1).padStart(2, '0')}_reference${extension}`, 'image', refmodStagingFolder) };
+          return { type: 'image', file: await stageComfyReference(comfyUrl, bytes, `${String(index + 1).padStart(2, '0')}_reference${extension}`, 'image', refmodStagingFolder) };
         }
         const role = reference.role ?? 'picture';
         const target = comfyReferenceUploadTarget({ attemptId: ctx.attemptId, assetVersionId: reference.assetVersionId, role, index, filename: reference.filename });
-        return { type: reference.type ?? 'image', role, file: await uploadComfyReference(comfyUrl, bytes, target.filename, reference.type ?? 'image', target.subfolder) };
+        return { type: reference.type ?? 'image', role, file: await stageComfyReference(comfyUrl, bytes, target.filename, reference.type ?? 'image', target.subfolder) };
       }));
       if (workbenchKind) {
-        if (!['actor','scene','prop','layout','image-edit','image-generate','refmod-create'].includes(workbenchKind)) throw new Error('INVALID_WORKBENCH_KIND');
+        if (!['actor','scene','prop','layout','image-edit','image-generate','refmod-create','video-enhance'].includes(workbenchKind)) throw new Error('INVALID_WORKBENCH_KIND');
         const graph = structuredClone(profile.graph) as Record<string, any>;
         const imageExecution = job.plan?.imageExecution as ImageExecution | undefined;
         if (imageExecution !== undefined) applyImageExecution(graph, imageExecution);
@@ -104,6 +123,12 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
         if (workbenchKind !== 'refmod-create') {
           bindWorkbenchImages(graph, imageNodeIds, images.map(({ file }) => file));
         }
+        if (workbenchKind === 'video-enhance') {
+          const videos = uploaded.filter((item) => item.type === 'video');
+          const inputRoot = process.env.QWEN_COMFY_INPUT_ROOT?.trim();
+          if (!inputRoot) throw new Error('VIDEO_ENHANCE_SHARED_INPUT_ROOT_REQUIRED');
+          bindWorkbenchVideos(graph, profile.referenceBindings?.videoNodeIds ?? [], videos.map(({ file }) => ({ ...file, path: resolvePath(inputRoot, file.subfolder ?? '', file.name) })));
+        }
         for (const node of Object.values(graph) as any[]) {
           if (node?.class_type === 'SatoDiveH3Image') node.inputs = { ...node.inputs, prompt: String(job.plan?.prompt ?? '') };
           // Preserve a linked Qwen Image prompt (often the TextGenerate enhancer).
@@ -113,8 +138,17 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
             if (prompt) node.inputs = { ...node.inputs, prompt };
           }
           if (node?.class_type === 'TextGenerate') node.inputs = { ...node.inputs, prompt: String(job.plan?.prompt ?? '') };
+          // MiniMax image-edit profiles use TextGenerateV2 to turn the assigned
+          // references plus the shot instruction into the caption consumed by
+          // MiniMaxH3ImageConditioning. Keep that prompt job-scoped: a static
+          // profile prompt silently makes later edits repeat the old request.
+          if ((workbenchKind === 'layout' || workbenchKind === 'image-edit') && node?.class_type === 'TextGenerateV2' && typeof node.inputs?.prompt === 'string') {
+            const directorPrompt = (job.plan as any)?.directorFields?.prompt;
+            const prompt = typeof directorPrompt === 'string' && directorPrompt.trim() ? directorPrompt : String(job.plan?.prompt ?? '');
+            if (prompt.trim()) node.inputs = { ...node.inputs, prompt };
+          }
           if (node?.class_type === 'H3RefModCreateFromFolder' && workbenchKind === 'refmod-create') node.inputs = { ...node.inputs, description: String(job.plan?.prompt ?? '') };
-          if (node?.class_type === 'SaveImage' || node?.class_type === 'SaveImageAdvanced') node.inputs = { ...node.inputs, filename_prefix: `qwendirector/${job.jobId}` };
+          if (node?.class_type === 'SaveImage' || node?.class_type === 'SaveImageAdvanced' || node?.class_type === 'SaveVideo') node.inputs = { ...node.inputs, filename_prefix: `qwendirector/${job.jobId}` };
           if (imageExecution === undefined && workbenchKind === 'image-generate' && node?.class_type === 'EmptyLatentImage') node.inputs = { ...node.inputs, width: Number(job.plan?.width ?? node.inputs.width), height: Number(job.plan?.height ?? node.inputs.height) };
           if (imageExecution === undefined && workbenchKind === 'image-generate' && node?.class_type === 'KSampler' && typeof job.plan?.seed === 'number') node.inputs = { ...node.inputs, seed: job.plan.seed };
         }

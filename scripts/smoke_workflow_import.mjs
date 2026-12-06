@@ -20,6 +20,17 @@ const named = convertComfyUiWorkflowToApi({ nodes: [
   Director: { output_node: true, input_order: { required: ['frame_rate', 'timeline_data'] }, input: { required: { frame_rate: ['INT', {}], timeline_data: ['STRING', {}] } } },
 });
 assert.deepEqual(named['7'].inputs, { frame_rate: 24, timeline_data: '{"segments":[]}' });
+const modernWidgets = convertComfyUiWorkflowToApi({ nodes: [
+  { id: 20, type: 'ModelLoader', inputs: [], outputs: [{ type: 'MODEL' }], widgets_values: ['model.safetensors', 'default'] },
+  { id: 21, type: 'Resize', inputs: [{ name: 'image', link: 30 }], outputs: [{ type: 'IMAGE' }], widgets_values: ['scale total pixels', 8, 'area'] },
+  { id: 22, type: 'ImageSink', inputs: [{ name: 'image', link: 31 }], outputs: [] },
+], links: [[30, 20, 0, 21, 0, 'MODEL'], [31, 21, 0, 22, 0, 'IMAGE']] }, {
+  ModelLoader: { output: ['MODEL'], input_order: { required: ['model_name', 'dtype'] }, input: { required: { model_name: [['model.safetensors'], {}], dtype: [['default', 'fp8'], {}] } } },
+  Resize: { output: ['IMAGE'], input_order: { required: ['image', 'resize_type', 'scale_method'] }, input: { required: { image: ['IMAGE', {}], resize_type: ['COMFY_DYNAMICCOMBO_V3', { options: [{ key: 'scale total pixels', inputs: { required: { megapixels: ['FLOAT', {}] } } }] }], scale_method: ['COMBO', { options: ['area'] }] } } },
+  ImageSink: { output_node: true, output: [], input: { required: { image: ['IMAGE', {}] } } },
+});
+assert.deepEqual(modernWidgets['20'].inputs, { model_name: 'model.safetensors', dtype: 'default' });
+assert.deepEqual(modernWidgets['21'].inputs, { image: ['20', 0], resize_type: 'scale total pixels', 'resize_type.megapixels': 8, scale_method: 'area' });
 assert.throws(() => convertComfyUiWorkflowToApi({ nodes: [{ id: 1, type: 'Unknown', inputs: [] }], links: [] }, {}), /WORKFLOW_NODE_CLASS_UNKNOWN/);
 const valueSchema = { TypedNode: { output: [], input: { required: { label:['STRING',{}], count:['INT',{}], speed:['FLOAT',{}], enabled:['BOOLEAN',{}], mode:['fast','quality'] } } } };
 assert.throws(() => validateComfyApiWorkflowSchema({ '1':{class_type:'TypedNode',inputs:{label:'ok',count:'24',speed:1,enabled:true,mode:'fast'} } }, valueSchema), /INPUT_VALUE_TYPE_INVALID:count:INT/);

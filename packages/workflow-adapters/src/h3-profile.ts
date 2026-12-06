@@ -10,7 +10,7 @@ export interface H3WorkflowProfile {
   modelStack: Array<{ role: 'diffusion' | 'lora' | 'text-encoder' | 'vae'; nodeClass: string; name: string }>;
 }
 
-function deriveModelStack(graph: ComfyApiWorkflow) {
+export function deriveModelStack(graph: ComfyApiWorkflow) {
   const loaders = [
     ['UNETLoader', 'unet_name', 'diffusion'], ['CheckpointLoaderSimple', 'ckpt_name', 'diffusion'],
     ['LoraLoader', 'lora_name', 'lora'], ['LoraLoaderModelOnly', 'lora_name', 'lora'], ['MiniMaxH3PDDAccApply', 'pdd_file', 'lora'],
