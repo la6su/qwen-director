@@ -54,10 +54,11 @@ app.addHook('preHandler', async (request, reply) => {
 });
 app.addHook('preHandler', async (request, reply) => {
   if (!('jobs' in attempts) || request.method !== 'POST') return;
-  const match = request.url.match(/^\/v1\/jobs\/([^/]+)\/(approve|cancel)$/);
+  const path = request.url.split('?')[0];
+  const match = path.match(/^\/v1\/jobs\/([^/]+)\/(approve|cancel)$/);
   const body = request.body as { shotId: string; planHash: string; idempotencyKey: string; requestHash: string; requiredCapabilities?: Record<string, unknown>; adapterId?: string; plan?: Record<string, unknown>; actor: string; retryBudget?: number } | undefined;
   try {
-    if (request.url === '/v1/jobs') {
+    if (path === '/v1/jobs') {
       if (!body || ![body.shotId,body.planHash,body.idempotencyKey,body.requestHash].every(v => typeof v === 'string' && v.length > 0)) return reply.code(400).send({code:'INVALID_INPUT'});
       const result = await attempts.jobs.create(body);
       return reply.code(result.replayed ? 200 : 201).send(result);
