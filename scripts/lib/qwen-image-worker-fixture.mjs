@@ -16,7 +16,7 @@ export const schema = {
 };
 
 // Each filename has its own bytes, including when a saver returns multiple takes.
-export async function startImageBackend({ files, outputNodeId = '9', holdHistory = false }) {
+export async function startImageBackend({ files, outputNodeId = '9', holdHistory = false, onSubmit }) {
   const mock = { uploads: [], submissions: [], outputRequests: 0, get submittedAttemptId() { return this.submissions[0]?.prompt_id; } };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -36,7 +36,9 @@ export async function startImageBackend({ files, outputNodeId = '9', holdHistory
     if (url.pathname === '/prompt' && req.method === 'POST') {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      mock.submissions.push(JSON.parse(Buffer.concat(chunks).toString()));
+      const submission = JSON.parse(Buffer.concat(chunks).toString());
+      if (onSubmit) await onSubmit(submission);
+      mock.submissions.push(submission);
       return json(200, { prompt_id: 'mock-qwen-edit-run' });
     }
     if (url.pathname === '/history/mock-qwen-edit-run') {

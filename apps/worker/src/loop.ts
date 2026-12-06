@@ -41,7 +41,9 @@ export class WorkerLoop {
         // The API may restart independently; keep the worker alive and retry.
         if (this.stopped || signal?.aborted) break;
         if (error instanceof WorkerAttemptExecutionError) {
-          console.error(`[worker] execution failed for job ${error.jobId}, attempt ${error.attemptId}: ${error.cause instanceof Error ? error.cause.message : String(error.cause)}`);
+          const cause = error.cause;
+          const detail = cause instanceof Error ? cause.stack ?? cause.message : String(cause);
+          console.error(`[worker] execution failed for job ${error.jobId}, attempt ${error.attemptId}: ${detail}`);
         } else {
           console.error(`[worker] claim failed: ${error instanceof Error ? error.message : String(error)}`);
         }

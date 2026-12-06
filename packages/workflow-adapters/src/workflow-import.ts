@@ -102,11 +102,30 @@ export function convertComfyUiWorkflowToApi(value: unknown, schema: Record<strin
       }
     }
     // Some legacy workflows omit widget socket records. Use ComfyUI's declared input order for the remaining values.
+    const takeWidget = (name: string, descriptor: any): void => {
+      if (!Array.isArray(values) || widgetIndex >= values.length) return;
+      if (descriptor?.[0] === 'COMFY_AUTOGROW_V3') return;
+      const value = values[widgetIndex++];
+      if (descriptor?.[0] !== 'COMFY_DYNAMICCOMBO_V3') {
+        apiInputs[name] = value;
+        return;
+      }
+      apiInputs[name] = value;
+      const option = descriptor[1]?.options?.find((item: any) => item.key === value);
+      const optionInputs = { ...(option?.inputs?.required ?? {}), ...(option?.inputs?.optional ?? {}) };
+      for (const [child, rawChildDescriptor] of Object.entries(optionInputs)) {
+        const childDescriptor = rawChildDescriptor as any;
+        if (widgetIndex >= values.length) break;
+        if (childDescriptor?.[0] === 'COMFY_DYNAMICCOMBO_V3' || childDescriptor?.[0] === 'COMFY_AUTOGROW_V3') continue;
+        apiInputs[`${name}.${child}`] = values[widgetIndex++];
+      }
+    };
     for (const name of orderedInputs) {
       if (apiInputs[name] !== undefined || (node.inputs ?? []).some((socket) => socket.name === name && socket.widget)) continue;
       const descriptor = input.required?.[name] ?? input.optional?.[name];
-      if (!descriptor || !['COMBO','STRING','INT','FLOAT','BOOLEAN','COMFY_DYNAMICCOMBO_V3','COMFY_AUTOGROW_V3'].includes(descriptor[0])) continue;
-      if (Array.isArray(values) && widgetIndex < values.length) apiInputs[name] = values[widgetIndex++];
+      const optionList = Array.isArray(descriptor?.[0]) && descriptor[0].length > 0 && descriptor[0].every((item: unknown) => typeof item === 'string');
+      if (!descriptor || (!optionList && !['COMBO','STRING','INT','FLOAT','BOOLEAN','COMFY_DYNAMICCOMBO_V3','COMFY_AUTOGROW_V3'].includes(descriptor[0]))) continue;
+      if (Array.isArray(values) && widgetIndex < values.length) takeWidget(name, descriptor);
     }
     const id = String(node.id);
     api[id] = { class_type: node.type, inputs: apiInputs };
