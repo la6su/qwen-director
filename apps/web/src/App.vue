@@ -608,7 +608,7 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
     try {
       const outputs = JSON.parse(outputJson);
       if (!Array.isArray(outputs) || !outputs.length) throw new Error('Нужен непустой массив выходов.');
-      manifest = { ...manifest, externalRunId:externalRunId.trim(), outputs };
+      manifest = { ...manifest, externalRunId, outputs };
     } catch (error) {
       status.value = error instanceof Error ? error.message : 'Некорректный JSON выходов.';
       return;

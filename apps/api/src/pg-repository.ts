@@ -177,6 +177,34 @@ export class PgAttemptRepository {
     finally { client.release(); }
   }
 
+  // Persist the backend-issued run ID for an uncertain attempt. The receipt is
+  // only accepted while the worker still holds a live lease under the same
+  // fencing token: null -> non-empty ID once, or an idempotent repeat of the
+  // very same ID. A different ID, wrong token, terminal state or expired lease
+  // is rejected without overwriting anything. The value stays a plain string —
+  // arbitrary backend IDs are preserved verbatim, never coerced to UUIDs. It is
+  // not written to error_detail and does not touch state or heartbeat_seq.
+  async recordExternalRunId(attemptId: string, fencingToken: number, externalRunId: unknown) {
+    if (typeof externalRunId !== 'string') throw new Error('INVALID_EXTERNAL_RUN_ID');
+    if (!externalRunId.trim() || externalRunId.length > 512) throw new Error('INVALID_EXTERNAL_RUN_ID');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Row lock first: concurrent receipts for the same attempt serialize, so
+      // the null -> ID transition and idempotent repeats cannot interleave.
+      await client.query('select id from attempts where id=$1 for update', [attemptId]);
+      const row = (await client.query(`update attempts set external_run_id=$3
+        where id=$1 and fencing_token=$2 and state in ('leased','running')
+          and lease_expires_at > clock_timestamp()
+          and (external_run_id is null or external_run_id=$3)
+        returning job_id,external_run_id`, [attemptId, fencingToken, externalRunId])).rows[0];
+      if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
+      await client.query('COMMIT');
+      return { attemptId, jobId: row.job_id, externalRunId: row.external_run_id };
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+  }
+
   async reconcileExpired() {
     const client = await this.pool.connect();
     try { await client.query('BEGIN'); const result = await client.query(`update attempts set state='unknown' where state in ('leased','running') and lease_expires_at < now() returning id,job_id`); if (result.rowCount) await client.query("update jobs set state='reconciling' where id = any($1::uuid[])", [result.rows.map((row) => row.job_id)]); await client.query('COMMIT'); return { reconciled: result.rowCount ?? 0, attempts: result.rows.map((row) => row.id) }; } catch (e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
@@ -187,12 +215,19 @@ export class PgAttemptRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const row = (await client.query("select job_id,state from attempts where id=$1 for update", [attemptId])).rows[0];
+      const row = (await client.query("select job_id,state,external_run_id from attempts where id=$1 for update", [attemptId])).rows[0];
       if (!row || row.state !== 'unknown') throw new Error('INVALID_RECONCILE_STATE');
       const next = decision === 'success' ? 'succeeded' : 'failed';
       if (decision === 'success') {
         if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('RECONCILE_MANIFEST_REQUIRED');
         const candidate = manifest as Record<string, unknown>;
+        // When the backend receipt was recorded for this attempt, manual success
+        // must prove it reconciles that exact run: the manifest ID has to equal
+        // the stored string byte-for-byte (no trim), checked before any manifest
+        // or asset write and state change. Without a stored ID the legacy path
+        // keeps accepting any non-empty trimmed ID.
+        const storedRunId = typeof row.external_run_id === 'string' ? row.external_run_id : null;
+        if (storedRunId !== null && candidate.externalRunId !== storedRunId) throw new Error('EXTERNAL_RUN_ID_MISMATCH');
         if (typeof candidate.externalRunId !== 'string' || !candidate.externalRunId.trim()) throw new Error('RECONCILE_EXTERNAL_RUN_ID_REQUIRED');
         if (!Array.isArray(candidate.outputs) || candidate.outputs.length === 0) throw new Error('RECONCILE_OUTPUTS_REQUIRED');
         const outputs = candidate.outputs.map((output) => {
@@ -210,7 +245,9 @@ export class PgAttemptRepository {
           if (existing && existing.asset_version_id !== output.assetVersionId) throw new Error('RECONCILE_OUTPUT_ASSET_MISMATCH');
           if (!existing) await client.query('insert into attempt_assets(attempt_id,asset_version_id,logical_name) values($1,$2,$3)', [attemptId, output.assetVersionId, output.logicalName]);
         }
-        const reconciledManifest = { externalRunId:candidate.externalRunId.trim(), reconciledBy:actor, outputs };
+        // Stored receipt IDs are kept verbatim (never trimmed); legacy attempts
+        // without a stored ID keep the existing trim behavior.
+        const reconciledManifest = { externalRunId:storedRunId !== null ? candidate.externalRunId : candidate.externalRunId.trim(), reconciledBy:actor, outputs };
         const hash = manifestHash(reconciledManifest);
         await client.query('insert into attempt_manifests(attempt_id,manifest_hash,manifest) values($1,$2,$3)', [attemptId, hash, reconciledManifest]);
       }
@@ -257,7 +294,7 @@ export class PgAttemptRepository {
   }
 
   async listAttempts(jobId: string) {
-    const result = await this.pool.query(`select id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at,heartbeat_seq,error_detail,created_at,error_at
+    const result = await this.pool.query(`select id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at,heartbeat_seq,error_detail,external_run_id,created_at,error_at
       from attempts where job_id=$1 order by created_at desc`, [jobId]);
     return result.rows;
   }
@@ -465,7 +502,7 @@ export class PgAttemptRepository {
     return { ...project, scenes: timeline, jobs, assets };
   }
   async getJobResult(jobId: string) {
-    const result = await this.pool.query(`select a.id as attempt_id,a.state as attempt_state,a.error_detail,m.manifest_hash,m.manifest,so.asset_version_id as selected_asset_version_id,so.selected_by,so.selected_at,
+    const result = await this.pool.query(`select a.id as attempt_id,a.state as attempt_state,a.error_detail,a.external_run_id,m.manifest_hash,m.manifest,so.asset_version_id as selected_asset_version_id,so.selected_by,so.selected_at,
       coalesce(jsonb_agg(jsonb_build_object('id',av.id,'logicalName',aa.logical_name,'sha256',av.sha256,'mimeType',av.mime_type,'byteSize',av.byte_size,'storageKey',av.storage_key,'provenance',av.provenance,'asset_kind',av.asset_kind,'tags',av.tags,'selectable',${selectableOutputExists('a.job_id', 'av.id')}) order by aa.logical_name) filter (where av.id is not null),'[]'::jsonb) as assets
       from attempts a left join attempt_manifests m on m.attempt_id=a.id left join job_selected_outputs so on so.job_id=a.job_id left join attempt_assets aa on aa.attempt_id=a.id left join asset_versions av on av.id=aa.asset_version_id
       where a.job_id=$1 group by a.id,m.manifest_hash,m.manifest,so.asset_version_id,so.selected_by,so.selected_at order by a.created_at desc limit 1`, [jobId]);

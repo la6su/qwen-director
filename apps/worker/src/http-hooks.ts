@@ -73,11 +73,52 @@ export class HttpExecutionHooks implements ExecutionHooks {
     } catch { return false; }
   }
   async fail(ctx: AttemptContext, error: unknown) {
-    const response = await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
+    let response: Response;
+    try {
+      response = await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }), signal: AbortSignal.timeout(10_000) });
+    } catch (error_) {
+      // The POST may have reached the API before the ack was lost; without proof the
+      // outcome stays ambiguous and routes to unknown instead of a false success.
+      throw new ExternalRunUnknownError(`FAILURE_REPORT_UNREACHABLE_${error_ instanceof Error ? error_.message : String(error_)}`);
+    }
     if (response.status === 409) throw new ExternalRunUnknownError('FAILURE_REPORT_REJECTED_409');
+    if (!response.ok) {
+      // 5xx: the report may have persisted before the ack was lost.
+      if (response.status >= 500) throw new ExternalRunUnknownError(`FAILURE_REPORT_UNREACHABLE_${response.status}`);
+      // Other 4xx are explicit rejections and stay failures.
+      throw new Error(`FAILURE_REPORT_FAILED_${response.status}`);
+    }
   }
   async unknown(ctx: AttemptContext, error: unknown, receipt?: Receipt) {
-    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }) });
+    // Bound the POST so a hung connection cannot hold execute() forever; the request
+    // is not retried and the error is not swallowed — it propagates to the caller.
+    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }), signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`UNKNOWN_SUBMIT_RECORD_FAILED_${response.status}`);
+  }
+  /** Persist the backend-issued run ID for an attempt under its fencing token. */
+  async saveReceipt(ctx: AttemptContext, receipt: Receipt) {
+    const body = JSON.stringify({ fencingToken: ctx.fencingToken, externalRunId: receipt.externalRunId });
+    let lastError: unknown;
+    // At most one retry, only on transport loss or 5xx. The body and token are
+    // identical across attempts so the API can deduplicate by ID.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(`${this.url(ctx)}/receipt`, { method:'POST', headers:this.headers(), body, signal: AbortSignal.timeout(10_000) });
+        if (response.status === 200) return; // confirmed persistence
+        // 501: explicit unsupported API — handle before the generic 5xx branch so
+        // it never retries with a second POST. Route to unknown after one POST.
+        if (response.status === 501) throw new ExternalRunUnknownError('RECEIPT_UNSUPPORTED_501', receipt.externalRunId);
+        if (response.status >= 500) { lastError = new Error(`RECEIPT_SAVE_${response.status}`); continue; }
+        // 4xx: explicit rejection, no retry. Do not treat as proof that external
+        // generation is absent — route to unknown instead. (501 handled above.)
+        throw new ExternalRunUnknownError(`RECEIPT_REJECTED_${response.status}`, receipt.externalRunId);
+      } catch (error) {
+        if (error instanceof ExternalRunUnknownError) throw error;
+        lastError = error; // transport loss or timeout: retry once with same body
+      }
+    }
+    // Two consecutive failures: persistence unconfirmed, route to unknown. Do not
+    // leak raw exception messages (may contain sensitive data); use a stable code.
+    throw new ExternalRunUnknownError('RECEIPT_SAVE_UNCONFIRMED', receipt.externalRunId);
   }
 }

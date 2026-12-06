@@ -565,6 +565,30 @@ app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; error?: 
   }
   return await attempts.markUnknown(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'external submit outcome unknown', request.body.externalRunId);
 } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
+// Backend receipt: persist the backend-issued run ID for a live attempt under
+// the same fencing token. Storage without recordExternalRunId (including the
+// in-memory repository) must answer 501 instead of pretending success.
+app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; externalRunId?: unknown } }>('/v1/attempts/:attemptId/receipt', async (request, reply) => {
+  if (!('recordExternalRunId' in attempts)) return reply.code(501).send({ code: 'RECEIPT_STORAGE_UNAVAILABLE' });
+  const body = request.body;
+  const externalRunId = typeof body?.externalRunId === 'string' ? body.externalRunId : undefined;
+  if (!Number.isSafeInteger(body?.fencingToken) || externalRunId === undefined || !externalRunId.trim() || externalRunId.length > 512) {
+    return reply.code(400).send({ code: 'INVALID_EXTERNAL_RUN_ID' });
+  }
+  try {
+    const result = await (attempts as any).recordExternalRunId(request.params.attemptId, body.fencingToken, externalRunId);
+    return reply.code(200).send(result);
+  } catch (error) {
+    const code = (error as Error).message;
+    if (code === 'INVALID_EXTERNAL_RUN_ID') return reply.code(400).send({ code });
+    if (code === 'FENCING_REJECTED_OR_INVALID_STATE') return reply.code(409).send({ code });
+    // Unexpected storage/infrastructure failures must not masquerade as a
+    // definitive fencing conflict: log without exposing IDs or secrets and let
+    // Fastify surface a generic 500 so callers can retry safely.
+    request.log.error('receipt storage failure');
+    return reply.code(500).send({ code: 'RECEIPT_STORAGE_ERROR' });
+  }
+});
 app.post('/v1/admin/reconcile', async (_request, reply) => { if (!('reconcileExpired' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); return (attempts as any).reconcileExpired(); });
 app.post<{ Params: { attemptId: string }; Body: { decision: 'success'|'failed'; actor: string; manifest?: unknown } }>('/v1/attempts/:attemptId/reconcile', async (request, reply) => { if (!('resolveUnknown' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).resolveUnknown(request.params.attemptId,request.body.decision,request.body.actor,request.body.manifest ?? {}); } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
 app.get<{ Params: { attemptId: string } }>('/v1/attempts/:attemptId/manifest', async (request, reply) => {
