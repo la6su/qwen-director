@@ -28,6 +28,14 @@ function canonicalJson(value: unknown): string {
 /** Marker inserted between reasoning segments when a reasoning-only completion is kept as diagnostic output. */
 const REASONING_SEPARATOR = '--- qwendirector:reasoning_fallback ---';
 
+/** Per-request deadline for artifact download during collection; bounded so a stalled body cannot hang the worker. */
+const COMFY_COLLECT_FETCH_TIMEOUT_MS = Number(process.env.QWEN_COMFY_COLLECT_TIMEOUT_MS ?? 300_000);
+
+/** fetch with a hard deadline covering connect, headers and body transfer so a hung stream cannot stall collection. */
+async function fetchWithTimeout(url: string): Promise<Response> {
+  return await fetch(url, { signal: AbortSignal.timeout(COMFY_COLLECT_FETCH_TIMEOUT_MS) });
+}
+
 export class LlamaCompletionExecutor {
   constructor(
     private readonly baseUrl = process.env.QWEN_LLAMA_URL ?? 'http://127.0.0.1:8081',
@@ -271,9 +279,22 @@ export class ComfyPromptExecutor {
           const extension = filename.toLowerCase().split('.').pop() ?? '';
           const videoMime = extension === 'mp4' ? 'video/mp4' : extension === 'webm' ? 'video/webm' : extension === 'mov' ? 'video/quicktime' : extension === 'mkv' ? 'video/x-matroska' : undefined;
           if (boundary && ['videos', 'gifs'].includes(field) && !videoMime) throw new Error(`COMFY_H3_VIDEO_FORMAT_UNSUPPORTED:${extension || 'missing'}`);
-          const response = await fetch(`${this.baseUrl}/view?${query}`);
-          if (!response.ok) throw new Error(`COMFY_OUTPUT_${response.status}`);
-          const bytes = new Uint8Array(await response.arrayBuffer());
+          // The render already succeeded (/history confirmed it), so a failed artifact download is not a
+          // failed generation: surface the backend-issued run ID via ComfyRunUnknownError so execute() calls
+          // hooks.unknown and persists receipt.externalRunId for manual reconciliation. Never resubmit the graph.
+          let response: Response;
+          let bytes: Uint8Array;
+          try {
+            response = await fetchWithTimeout(`${this.baseUrl}/view?${query}`);
+            if (!response.ok) throw new Error(`COMFY_OUTPUT_${response.status}`);
+            // arrayBuffer() also throws on a truncated/aborted body stream.
+            bytes = new Uint8Array(await response.arrayBuffer());
+          } catch (error) {
+            throw new ComfyRunUnknownError(
+              `COMFY_VIEW_DOWNLOAD_FAILED:${extension || 'unknown'}:${error instanceof Error ? error.message : String(error)}`.slice(0, 1000),
+              receipt.externalRunId,
+            );
+          }
           const mimeType = videoMime ?? (field === 'gifs' && extension === 'gif' ? 'image/gif' : field === 'images' ? (extension === 'jpg' || extension === 'jpeg' ? 'image/jpeg' : extension === 'webp' ? 'image/webp' : extension === 'avif' ? 'image/avif' : 'image/png') : field === 'audio' ? 'audio/wav' : 'application/octet-stream');
           files.push({ logicalName: `comfy-${nodeId}-${index}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`, mimeType, contentBase64: Buffer.from(bytes).toString('base64'), outputNodeId: nodeId });
         }
