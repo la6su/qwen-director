@@ -73,11 +73,26 @@ export class HttpExecutionHooks implements ExecutionHooks {
     } catch { return false; }
   }
   async fail(ctx: AttemptContext, error: unknown) {
-    const response = await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }) });
+    let response: Response;
+    try {
+      response = await fetch(`${this.url(ctx)}/cancel`, { method: 'POST', headers: this.headers(), body: JSON.stringify({ fencingToken: ctx.fencingToken, error: String(error) }), signal: AbortSignal.timeout(10_000) });
+    } catch (error_) {
+      // The POST may have reached the API before the ack was lost; without proof the
+      // outcome stays ambiguous and routes to unknown instead of a false success.
+      throw new ExternalRunUnknownError(`FAILURE_REPORT_UNREACHABLE_${error_ instanceof Error ? error_.message : String(error_)}`);
+    }
     if (response.status === 409) throw new ExternalRunUnknownError('FAILURE_REPORT_REJECTED_409');
+    if (!response.ok) {
+      // 5xx: the report may have persisted before the ack was lost.
+      if (response.status >= 500) throw new ExternalRunUnknownError(`FAILURE_REPORT_UNREACHABLE_${response.status}`);
+      // Other 4xx are explicit rejections and stay failures.
+      throw new Error(`FAILURE_REPORT_FAILED_${response.status}`);
+    }
   }
   async unknown(ctx: AttemptContext, error: unknown, receipt?: Receipt) {
-    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }) });
+    // Bound the POST so a hung connection cannot hold execute() forever; the request
+    // is not retried and the error is not swallowed — it propagates to the caller.
+    const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }), signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`UNKNOWN_SUBMIT_RECORD_FAILED_${response.status}`);
   }
 }
