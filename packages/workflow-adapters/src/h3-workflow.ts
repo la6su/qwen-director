@@ -111,7 +111,10 @@ export function validateH3Workflow(workflow: ComfyApiWorkflow): H3WorkflowBounda
   const find = (classType: string): Array<[string, NonNullable<ComfyApiWorkflow[string]>]> => Object.entries(workflow).filter(([, node]) => node?.class_type === classType);
   const ref2va = find('MiniMaxH3ReferenceToVideo'); const i2va = find('MiniMaxH3ImageToVideo'); const noise = find('RandomNoise'); const save = find('SaveVideo');
   if (ref2va.length + i2va.length !== 1) throw new Error(`H3_WORKFLOW_REQUIRES_ONE_H3_NODE:${ref2va.length + i2va.length}`);
-  if (ref2va.length && (find('MMH3UltimateUpscale').length || find('VedaSparseAttention').length)) return validateVedaWorkflow(workflow, ref2va[0][0], ref2va[0][1], find);
+  // VEDA has a dedicated multi-output boundary. Other H3 profiles may use the
+  // same MMH3UltimateUpscale node as a downstream refinement stage while
+  // retaining the ordinary single-output H3 job contract.
+  if (ref2va.length && find('VedaSparseAttention').length) return validateVedaWorkflow(workflow, ref2va[0][0], ref2va[0][1], find);
   if (noise.length !== 1) throw new Error(`H3_WORKFLOW_REQUIRES_ONE_NOISE_NODE:${noise.length}`);
   if (save.length !== 1) throw new Error(`H3_WORKFLOW_REQUIRES_ONE_SAVE_NODE:${save.length}`);
   validateH3OutputPath(workflow, (i2va[0] ?? ref2va[0])[0], noise[0][0], save[0][0]);
@@ -154,13 +157,16 @@ export async function preflightH3Runtime(baseUrl: string, workflow?: ComfyApiWor
     LoraLoaderModelOnly: ['lora_name'], CLIPLoader: ['clip_name'], VAELoader: ['vae_name'],
     DualCLIPLoader: ['clip_name1', 'clip_name2'], TripleCLIPLoader: ['clip_name1', 'clip_name2', 'clip_name3'],
     MiniMaxH3PDDAccApply: ['pdd_file'],
+    MMH3LatentUpscaleWithModelParams: ['model_name'],
   };
   for (const [nodeId, node] of Object.entries(workflow)) {
     for (const key of fileInputs[node?.class_type ?? ''] ?? []) {
       const value = node.inputs?.[key];
       if (typeof value !== 'string' || !value) continue;
-      const options = (info[node.class_type!] as any)?.input?.required?.[key]?.[0]
-        ?? (info[node.class_type!] as any)?.input?.optional?.[key]?.[0];
+      const spec = (info[node.class_type!] as any)?.input?.required?.[key]
+        ?? (info[node.class_type!] as any)?.input?.optional?.[key];
+      const options = Array.isArray(spec?.[0]) ? spec[0]
+        : Array.isArray(spec?.[1]?.options) ? spec[1].options : undefined;
       if (!Array.isArray(options)) throw new Error(`COMFY_MODEL_CATALOG_UNAVAILABLE:${nodeId}:${node.class_type}:${key}`);
       if (!options.includes(value)) throw new Error(`COMFY_MISSING_MODEL:${nodeId}:${node.class_type}:${key}:${value}`);
     }
