@@ -7,7 +7,7 @@ TypeScript worker для локальных исполнителей. Регис
 - `llama.cpp` — локальное текстовое выполнение через `QWEN_LLAMA_URL`;
 - `comfyui` — загрузка references, инъекция immutable H3 workflow snapshot и polling/collect финального output через `COMFYUI_URL`.
 
-ComfyUI uploads изолируются в подпапках по attempt ID. Если worker и ComfyUI имеют общий файловый доступ, `QWEN_COMFY_INPUT_ROOT` можно явно задать корнем `input`; после завершения/ошибки worker удаляет только соответствующие attempt-папки `qwendirector_refs` и `qwendirector_refmods`. Без этой настройки файлы сохраняются. Очистка при аварийном завершении worker не выполняется; такие остатки требуют отдельной ручной проверки.
+ComfyUI references изолируются в подпапках по attempt ID. По умолчанию worker использует `/upload/image`; если этот endpoint недоступен или падает, а worker и ComfyUI имеют общий файловый доступ, явно заданный `QWEN_COMFY_INPUT_ROOT` переключает staging на локальный input root. Оба пути формируют `qwendirector_refs/<attemptId>` либо `qwendirector_refmods/<attemptId>` и передают ComfyUI только относительное имя входного файла. При локальном staging запрещены path traversal, symlink-компоненты и overwrite существующего файла. После завершения/ошибки worker удаляет только attempt-папки. Без этой настройки используется HTTP upload, файлы сохраняются; очистка при аварийном завершении worker не выполняется, остатки требуют отдельной ручной проверки.
 
 Запуск из checkout:
 

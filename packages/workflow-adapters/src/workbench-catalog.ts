@@ -13,6 +13,7 @@ export const WORKBENCH_WORKFLOW_SPECS: Record<WorkbenchKind, { fileName: string;
   'image-edit': { fileName: 'image_edit_QwenImage21.api.json', requiredClasses: ['LoadImage', 'TextEncodeQwenImage21', 'VAELoader', 'SaveImageAdvanced'] },
   'image-generate': { fileName: 'qwen_image_2.1_text_to_image.api.json', requiredClasses: ['UNETLoader', 'CLIPLoader', 'VAELoader', 'QwenImage21Cache', 'TextEncodeQwenImage21', 'EmptyLatentImage', 'KSampler', 'VAEDecode', 'SaveImageAdvanced'] },
   'refmod-create': { fileName: 'h3_refmod_create.api.json', requiredClasses: ['VAELoader', 'H3RefModCreateFromFolder'] },
+  'video-enhance': { fileName: 'video_enhance_dlss5.api.json', requiredClasses: ['VHS_LoadVideoPath', 'CreateVideo', 'RH_DLSS5Enhance', 'SaveVideo'] },
 };
 
 function canonicalJson(value: unknown): string {
@@ -57,7 +58,8 @@ export function prepareWorkbenchGraph(kind: WorkbenchKind, source: Record<string
 export function resolveWorkbenchOutputBindings(kind: WorkbenchKind, graph: Record<string, any>, bindings?: Record<string, string>) {
   if (kind === 'refmod-create') return {};
   const contract = getWorkbenchContract(kind);
-  const nodeIds = Object.entries(graph).filter(([, node]) => ['SaveImage', 'SaveImageAdvanced'].includes(node?.class_type)).map(([id]) => id).sort();
+  const saverTypes = kind === 'video-enhance' ? ['SaveVideo'] : ['SaveImage', 'SaveImageAdvanced'];
+  const nodeIds = Object.entries(graph).filter(([, node]) => saverTypes.includes(node?.class_type)).map(([id]) => id).sort();
   if (!nodeIds.length) throw new Error(`WORKBENCH_OUTPUT_NODES_MISSING:${kind}`);
   if (!bindings && nodeIds.length === 1) return { [nodeIds[0]]: contract.outputSlots[0] };
   if (!bindings || Object.keys(bindings).length !== nodeIds.length || nodeIds.some((id) => !Object.hasOwn(bindings, id))) throw new Error('WORKBENCH_OUTPUT_BINDINGS_INCOMPLETE');
@@ -73,6 +75,16 @@ export function bindWorkbenchImages(graph: Record<string, any>, imageNodeIds: st
     if (node?.class_type !== 'LoadImage') throw new Error('INVALID_WORKBENCH_IMAGE_BINDING');
     const file = images[index];
     node.inputs = { ...node.inputs, image: file.subfolder ? `${file.subfolder}/${file.name}` : file.name };
+  });
+}
+
+export function bindWorkbenchVideos(graph: Record<string, any>, videoNodeIds: string[], videos: Array<{ name: string; subfolder?: string; path?: string }>) {
+  if (videos.length !== videoNodeIds.length || videos.length !== 1) throw new Error('VIDEO_ENHANCE_REFERENCE_COUNT_MISMATCH');
+  videoNodeIds.forEach((id, index) => {
+    const node = graph[id];
+    if (node?.class_type !== 'VHS_LoadVideoPath') throw new Error('INVALID_WORKBENCH_VIDEO_BINDING');
+    const file = videos[index];
+    node.inputs = { ...node.inputs, video: file.path ?? (file.subfolder ? `${file.subfolder}/${file.name}` : file.name) };
   });
 }
 
@@ -120,14 +132,14 @@ function collectLinks(value: unknown): Array<[string, number]> {
   return value.flatMap(collectLinks);
 }
 
-export function validateWorkbenchGraph(kind: WorkbenchKind, graph: Record<string, any>, expectedDigest?: string, outputBindings?: Record<string, string>, imageNodeIds?: string[]): { digest: string; classes: string[]; outputBindings: Record<string, string>; imageNodeIds: string[] } {
+export function validateWorkbenchGraph(kind: WorkbenchKind, graph: Record<string, any>, expectedDigest?: string, outputBindings?: Record<string, string>, imageNodeIds?: string[], videoNodeIds?: string[]): { digest: string; classes: string[]; outputBindings: Record<string, string>; imageNodeIds: string[]; videoNodeIds: string[] } {
   const contract = getWorkbenchContract(kind);
   if (!graph || typeof graph !== 'object' || !Object.keys(graph).length) throw new Error('WORKBENCH_GRAPH_REQUIRED');
   const classes = [...new Set(Object.values(graph).map((node) => node?.class_type).filter((value): value is string => typeof value === 'string'))];
   const missing = WORKBENCH_WORKFLOW_SPECS[kind].requiredClasses.filter((name) => !classes.includes(name));
   if (missing.length) throw new Error(`WORKBENCH_CLASSES_MISSING:${kind}:${missing.join(',')}`);
   const resolvedOutputBindings = resolveWorkbenchOutputBindings(kind, graph, outputBindings);
-  const resolvedImageNodeIds = resolveWorkbenchImageBindings(kind, graph, imageNodeIds);
+  const resolvedImageNodeIds = kind === 'video-enhance' ? [] : resolveWorkbenchImageBindings(kind, graph, imageNodeIds);
   validateGeneratedImageOutputs(kind, graph);
   if (kind === 'image-generate' && classes.includes('LoadImage')) throw new Error('IMAGE_GENERATE_MUST_NOT_LOAD_IMAGE');
   if (kind === 'image-generate' && (classes.filter((name) => name === 'TextEncodeQwenImage21').length !== 1 || classes.filter((name) => name === 'KSampler').length !== 1 || classes.filter((name) => name === 'SaveImageAdvanced').length !== 1)) throw new Error('IMAGE_GENERATE_BOUNDARY_INVALID');
@@ -146,6 +158,17 @@ export function validateWorkbenchGraph(kind: WorkbenchKind, graph: Record<string
     const creator = creators[0][1] as any;
     if (creator.inputs?.save !== true || creator.inputs?.save_layout !== 'bundle' || creator.inputs?.use_subfolders === true) throw new Error('REFMOD_CREATE_SAVE_POLICY_INVALID');
     if (!Array.isArray(creator.inputs?.vae) || graph[String(creator.inputs.vae[0])]?.class_type !== 'VAELoader') throw new Error('REFMOD_CREATE_VIDEO_VAE_REQUIRED');
+  }
+  if (kind === 'video-enhance') {
+    const loaders = Object.entries(graph).filter(([, node]) => node?.class_type === 'VHS_LoadVideoPath');
+    const creators = Object.entries(graph).filter(([, node]) => node?.class_type === 'CreateVideo');
+    const savers = Object.entries(graph).filter(([, node]) => node?.class_type === 'SaveVideo');
+    const enhancers = Object.entries(graph).filter(([, node]) => node?.class_type === 'RH_DLSS5Enhance');
+    const boundVideos = videoNodeIds ?? loaders.map(([id]) => id);
+    if (loaders.length !== 1 || creators.length !== 1 || savers.length !== 1 || enhancers.length !== 1 || boundVideos.length !== 1 || boundVideos[0] !== loaders[0]?.[0] || creators[0][1].inputs?.images?.[0] !== loaders[0][0] || creators[0][1].inputs?.audio?.[0] !== loaders[0][0] || !Array.isArray(enhancers[0][1].inputs?.video) || enhancers[0][1].inputs.video[0] !== creators[0][0] || !Array.isArray(savers[0][1].inputs?.video) || savers[0][1].inputs.video[0] !== enhancers[0][0]) throw new Error('VIDEO_ENHANCE_PATH_INVALID');
+    const digest = digestWorkflow(graph);
+    if (expectedDigest && digest.toLowerCase() !== expectedDigest.toLowerCase()) throw new Error('WORKBENCH_WORKFLOW_DIGEST_MISMATCH');
+    return { digest, classes: [...classes, `contract:${contract.outputSlots.join(',')}`], outputBindings: resolvedOutputBindings, imageNodeIds: resolvedImageNodeIds, videoNodeIds: boundVideos };
   }
   if (kind === 'image-edit') {
     const encoders = Object.entries(graph).filter(([, node]) => node?.class_type === 'TextEncodeQwenImage21');
@@ -189,5 +212,5 @@ export function validateWorkbenchGraph(kind: WorkbenchKind, graph: Record<string
   }
   const digest = digestWorkflow(graph);
   if (expectedDigest && digest.toLowerCase() !== expectedDigest.toLowerCase()) throw new Error('WORKBENCH_WORKFLOW_DIGEST_MISMATCH');
-  return { digest, classes: [...classes, `contract:${contract.outputSlots.join(',')}`], outputBindings: resolvedOutputBindings, imageNodeIds: resolvedImageNodeIds };
+  return { digest, classes: [...classes, `contract:${contract.outputSlots.join(',')}`], outputBindings: resolvedOutputBindings, imageNodeIds: resolvedImageNodeIds, videoNodeIds: [] };
 }

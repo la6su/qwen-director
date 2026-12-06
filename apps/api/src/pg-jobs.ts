@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { compileDirectorPrompt, compileH3BasePrompt, compileH3Fl2VAPrompt, compileH3Ref2VAPrompt, compileQwenImageEditPrompt, getDirectorPromptCompleteness, inspectH3Prompt, type DirectorPromptFields, type H3PromptMode } from '@qwendirector/contracts/prompt';
-import { createH3WorkflowProfile, createH3RefModWorkflowProfile } from '@qwendirector/workflow-adapters/h3-profile';
+import { createH3WorkflowProfile, createH3RefModWorkflowProfile, deriveModelStack } from '@qwendirector/workflow-adapters/h3-profile';
 import { prepareWorkbenchGraph, validateWorkbenchGraph } from '@qwendirector/workflow-adapters/workbench-catalog';
 import { resolveImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import type { WorkbenchKind } from '@qwendirector/workflow-adapters/workbenches';
@@ -128,10 +128,10 @@ export class PgJobRepository {
         if (body.workflowProfileId) { const stored=(await c.query('select id,name,graph,graph_hash,boundary,reference_bindings from workflow_profiles where id=$1 and active=true',[body.workflowProfileId])).rows[0]; if (!stored) throw new Error('WORKFLOW_PROFILE_NOT_ACTIVE'); source=stored.graph; body.workflowReferenceBindings = { ...(stored.reference_bindings ?? {}), ...(stored.boundary?.outputBindings ? { outputBindings: stored.boundary.outputBindings } : {}) }; }
         if (!source) throw new Error('INVALID_WORKFLOW_PLAN');
         const workbenchKind = body.workflowReferenceBindings?.workbenchKind;
-        if (workbenchKind && ['actor','scene','prop','layout','image-edit','image-generate','refmod-create'].includes(workbenchKind)) {
+        if (workbenchKind && ['actor','scene','prop','layout','image-edit','image-generate','refmod-create','video-enhance'].includes(workbenchKind)) {
           source = prepareWorkbenchGraph(workbenchKind as WorkbenchKind, source);
-          const validation = validateWorkbenchGraph(workbenchKind as WorkbenchKind, source, undefined, body.workflowReferenceBindings?.outputBindings, body.workflowReferenceBindings?.imageNodeIds);
-          workflowProfile = { schemaVersion: '1.0', id: body.workflowProfileId ?? `${workbenchKind}-custom`, name: body.workflowProfileName ?? `${workbenchKind} workbench`, graph: source, graphHash: createHash('sha256').update(canonicalJson(source)).digest('hex'), boundary: { workbenchKind, outputBindings: validation.outputBindings }, referenceBindings: { ...body.workflowReferenceBindings, imageNodeIds: validation.imageNodeIds }, qualityHint: 'unknown', loras: [] };
+          const validation = validateWorkbenchGraph(workbenchKind as WorkbenchKind, source, undefined, body.workflowReferenceBindings?.outputBindings, body.workflowReferenceBindings?.imageNodeIds, body.workflowReferenceBindings?.videoNodeIds);
+          workflowProfile = { schemaVersion: '1.0', id: body.workflowProfileId ?? `${workbenchKind}-custom`, name: body.workflowProfileName ?? `${workbenchKind} workbench`, graph: source, graphHash: createHash('sha256').update(canonicalJson(source)).digest('hex'), boundary: { workbenchKind, outputBindings: validation.outputBindings }, referenceBindings: { ...body.workflowReferenceBindings, imageNodeIds: validation.imageNodeIds, videoNodeIds: validation.videoNodeIds }, qualityHint: 'unknown', loras: [], modelStack: deriveModelStack(source) };
         } else workflowProfile = body.workflowReferenceBindings?.mode === 'refmod-i2v'
           ? createH3RefModWorkflowProfile(body.workflowProfileId ?? 'h3-refmod-custom', body.workflowProfileName ?? 'H3 RefMod workflow', source, body.workflowReferenceBindings)
           : createH3WorkflowProfile(body.workflowProfileId ?? 'h3-custom', body.workflowProfileName ?? 'H3 workflow', source, body.workflowReferenceBindings);
@@ -159,8 +159,13 @@ export class PgJobRepository {
         const mimeById = new Map(found.rows.map((row:any)=>[row.id, String(row.mime_type)]));
         if (references.some((reference:any) => reference.type === 'audio' ? !mimeById.get(reference.assetVersionId)?.startsWith('audio/') : reference.type === 'video' ? !mimeById.get(reference.assetVersionId)?.startsWith('video/') : !mimeById.get(reference.assetVersionId)?.startsWith('image/'))) throw new Error('REFERENCE_MIME_MISMATCH');
       }
-      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && references.some((reference:any) => reference.type !== 'image')) throw new Error('WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED');
-      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'refmod-create') {
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind === 'video-enhance' && references.some((reference:any) => reference.type !== 'video')) throw new Error('VIDEO_ENHANCE_VIDEO_REFERENCE_REQUIRED');
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'video-enhance' && references.some((reference:any) => reference.type !== 'image')) throw new Error('WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED');
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind === 'video-enhance') {
+        const expected = workflowProfile.referenceBindings?.videoNodeIds?.length ?? 0;
+        if (references.filter((reference: any) => reference.type === 'video').length !== expected || expected !== 1) throw new Error('VIDEO_ENHANCE_REFERENCE_COUNT_MISMATCH');
+      }
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'refmod-create' && workflowProfile.boundary.workbenchKind !== 'video-enhance') {
         const expected = workflowProfile.referenceBindings?.imageNodeIds?.length ?? 0;
         if (references.filter((reference: any) => reference.type === 'image').length !== expected) throw new Error('WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH');
       }
