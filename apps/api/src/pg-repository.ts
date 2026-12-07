@@ -628,4 +628,184 @@ export class PgAttemptRepository {
       on conflict(sha256) do update set sha256=excluded.sha256 returning id,sha256,byte_size,mime_type,storage_key`, [randomUUID(), blob.sha256, blob.byteSize, blob.mimeType, blob.storageKey, { actor, logicalName, source:'operator-import', assetKind, tags, derivedFromAssetVersionIds }, assetKind, JSON.stringify(tags)]);
     return { assetVersionId: result.rows[0].id, logicalName, ...blob };
   }
+
+  // Claim-gate control (migrations 027/028): singleton public.director_claim_gate(id=1)
+  // plus append-only audit log public.director_claim_gate_events. The gate only blocks
+  // NEW attempt inserts via the BEFORE INSERT trigger; it never touches jobs/node/attempt
+  // rows and never waits for running work. These two methods are the sole programmatic
+  // write path: a short transaction, idempotent by requestId (event id = requestId),
+  // serialized by SELECT ... FOR UPDATE on the singleton row. actor is stored as the
+  // original label (not an identity credential); validation runs before any query so
+  // invalid input never opens a transaction or changes gate/events.
+  async getClaimGate(): Promise<{ paused: boolean }> {
+    const result = await this.pool.query('select paused from public.director_claim_gate where id=1');
+    if (!result.rowCount) throw new Error('CLAIM_GATE_MISSING');
+    return { paused: Boolean(result.rows[0].paused) };
+  }
+
+  async setClaimGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
+    // Strict validation BEFORE any query: paused must be exactly boolean, actor a
+    // non-empty trimmed string of at most 128 chars (same bound as the events-table
+    // check constraint), requestId a canonical UUID. The stored actor is the original
+    // label — never trimmed, never coerced. Invalid input -> INVALID_CLAIM_GATE_REQUEST
+    // with no transaction and no gate/event change.
+    if (!input || typeof input !== 'object') throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    const { paused, actor, requestId } = input as { paused?: unknown; actor?: unknown; requestId?: unknown };
+    if (typeof paused !== 'boolean') throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent toggles on the singleton row; a missing gate row is a
+      // system fault -> CLAIM_GATE_MISSING, nothing changes.
+      const gate = await client.query('select paused from public.director_claim_gate where id=1 for update');
+      if (!gate.rowCount) throw new Error('CLAIM_GATE_MISSING');
+      // Idempotency by event id: a repeat of the very same requestId with identical
+      // content updates/inserts nothing and returns the CURRENT gate state (which may
+      // have changed after the original call) + replayed:true. A different paused or
+      // actor under the same requestId -> IDEMPOTENCY_CONFLICT, nothing changes.
+      const event = await client.query('select paused, actor from public.director_claim_gate_events where id=$1', [requestId]);
+      if (event.rowCount) {
+        const prior = event.rows[0];
+        if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
+        await client.query('COMMIT');
+        return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
+      }
+      // Gate UPDATE and event INSERT commit together in this one short transaction;
+      // any error rolls both back. No jobs/node/attempt rows are touched.
+      await client.query('update public.director_claim_gate set paused=$1 where id=1', [paused]);
+      await client.query('insert into public.director_claim_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
+      await client.query('COMMIT');
+      return { paused, replayed: false, requestId };
+    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+  }
+
+  // Intake-gate control (migration 029): singleton public.director_intake_gate(id=1)
+  // plus append-only audit log public.director_intake_gate_events. The gate blocks
+  // NEW inserts into jobs/approvals and queue transitions via BEFORE triggers; it never
+  // touches jobs/approval rows itself and never waits for running work. These two methods
+  // are one programmatic write path: a short transaction, idempotent by requestId
+  // (event id = requestId), serialized by SELECT ... FOR UPDATE on the singleton row.
+  // actor is stored as the original label (not an identity credential); validation runs
+  // before any query so invalid input never opens a transaction or changes gate/events.
+  async getIntakeGate(): Promise<{ paused: boolean }> {
+    const result = await this.pool.query('select paused from public.director_intake_gate where id=1');
+    if (!result.rowCount) throw new Error('INTAKE_GATE_MISSING');
+    return { paused: Boolean(result.rows[0].paused) };
+  }
+
+  async setIntakeGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
+    // Strict validation BEFORE any query: paused must be exactly boolean, actor a
+    // non-empty trimmed string of at most 128 chars (same bound as the events-table
+    // check constraint), requestId a canonical UUID. The stored actor is the original
+    // label — never trimmed, never coerced. Invalid input -> INVALID_INTAKE_GATE_REQUEST
+    // with no transaction and no gate/event change.
+    if (!input || typeof input !== 'object') throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    const { paused, actor, requestId } = input as { paused?: unknown; actor?: unknown; requestId?: unknown };
+    if (typeof paused !== 'boolean') throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent toggles on the singleton row; a missing gate row is a
+      // system fault -> INTAKE_GATE_MISSING, nothing changes. Only the intake gate
+      // row is locked — no jobs/approvals rows are touched or blocked.
+      const gate = await client.query('select paused from public.director_intake_gate where id=1 for update');
+      if (!gate.rowCount) throw new Error('INTAKE_GATE_MISSING');
+      // Idempotency by event id: a repeat of the very same requestId with identical
+      // content updates/inserts nothing and returns the CURRENT gate state (which may
+      // have changed after the original call) + replayed:true. A different paused or
+      // actor under the same requestId -> IDEMPOTENCY_CONFLICT, nothing changes.
+      const event = await client.query('select paused, actor from public.director_intake_gate_events where id=$1', [requestId]);
+      if (event.rowCount) {
+        const prior = event.rows[0];
+        if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
+        await client.query('COMMIT');
+        return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
+      }
+      // Gate UPDATE and event INSERT commit together in this one short transaction;
+      // any error rolls both back. No jobs/approvals rows are touched.
+      await client.query('update public.director_intake_gate set paused=$1 where id=1', [paused]);
+      await client.query('insert into public.director_intake_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
+      await client.query('COMMIT');
+      return { paused, replayed: false, requestId };
+    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+  }
+
+  // Read-only database snapshot for drain observation: ONE SELECT in a single
+  // statement, so statement_timestamp() and all reads share one consistent
+  // statement snapshot (default read committed — no transaction is opened).
+  // Pure read: no writes, no network calls, no external-state analysis, and no
+  // ready/safeToStop verdict. A missing gate row yields null paused (never a
+  // fabricated false); counts cover every existing state of public.jobs and
+  // public.attempts independently — attempts are never filtered by job state;
+  // coalesce(...,'{}'::jsonb) keeps empty tables as {} instead of null.
+  async getDrainSnapshot(): Promise<{
+    capturedAt: string;
+    claimPaused: boolean | null;
+    intakePaused: boolean | null;
+    jobStates: Record<string, number>;
+    attemptStates: Record<string, number>;
+    unknownWithExternalId: number;
+    unknownWithoutExternalId: number;
+    scope: 'database_snapshot_only';
+  }> {
+    const result = await this.pool.query(`
+      select statement_timestamp() as captured_at,
+        (select paused from public.director_claim_gate where id=1) as claim_paused,
+        (select paused from public.director_intake_gate where id=1) as intake_paused,
+        coalesce((select jsonb_object_agg(state::text, n)
+          from (select state, count(*) as n from public.jobs group by state) g), '{}'::jsonb) as job_states,
+        coalesce((select jsonb_object_agg(state::text, n)
+          from (select state, count(*) as n from public.attempts group by state) g), '{}'::jsonb) as attempt_states,
+        (select count(*) from public.attempts where state='unknown' and external_run_id is not null) as unknown_with_external_id,
+        (select count(*) from public.attempts where state='unknown' and external_run_id is null) as unknown_without_external_id
+    `);
+    const row = result.rows[0];
+    return {
+      capturedAt: row.captured_at.toISOString(),
+      claimPaused: row.claim_paused ?? null,
+      intakePaused: row.intake_paused ?? null,
+      jobStates: row.job_states,
+      attemptStates: row.attempt_states,
+      unknownWithExternalId: Number(row.unknown_with_external_id),
+      unknownWithoutExternalId: Number(row.unknown_without_external_id),
+      scope: 'database_snapshot_only',
+    };
+  }
+
+  // Read-only paging over attempts stuck in state='unknown' for manual
+  // reconciliation. ONE SELECT, strictly ordered by the UUID primary key — no
+  // timestamps, so page order is stable and deterministic under concurrent
+  // changes. Each call reads its own statement snapshot: pages are separate
+  // snapshots and this method makes no completeness claim when rows change
+  // between calls. Pure read: no state changes, no backend calls, no writes.
+  // Only attemptId/jobId/hasExternalRunId are returned — external_run_id,
+  // error_detail and user data never leave the database through this method.
+  // The API performs strict validation of limit/cursor; this method re-checks
+  // fail-fast BEFORE any query: limit must be an integer in 1..100 and a
+  // non-null cursor must be a canonical UUID. Invalid input throws without
+  // touching the pool. nextCursor is the id of the last returned row, present
+  // only when at least one further unknown row exists (limit+1 fetched).
+  async listUnknownAttempts(limit: number, cursor: string | null): Promise<{
+    attempts: Array<{ attemptId: string; jobId: string; hasExternalRunId: boolean }>;
+    nextCursor: string | null;
+    scope: 'database_pages_not_snapshot';
+  }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('INVALID_LIMIT');
+    if (cursor !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cursor)) throw new Error('INVALID_CURSOR');
+    const result = await this.pool.query(
+      `select id, job_id, external_run_id is not null as has_external_run_id
+       from public.attempts
+       where state='unknown' and ($1::uuid is null or id > $1::uuid)
+       order by id asc limit $2`,
+      [cursor, limit + 1],
+    );
+    const rows = result.rows;
+    const hasMore = rows.length > limit;
+    const attempts = rows.slice(0, limit).map((row) => ({ attemptId: row.id as string, jobId: row.job_id as string, hasExternalRunId: Boolean(row.has_external_run_id) }));
+    return { attempts, nextCursor: hasMore && attempts.length ? attempts[attempts.length - 1].attemptId : null, scope: 'database_pages_not_snapshot' };
+  }
 }
