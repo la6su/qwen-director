@@ -95,4 +95,30 @@ export class HttpExecutionHooks implements ExecutionHooks {
     const response = await fetch(`${this.url(ctx)}/unknown`, { method:'POST', headers:this.headers(), body:JSON.stringify({ fencingToken:ctx.fencingToken, error:String(error), ...(receipt?.externalRunId ? { externalRunId:receipt.externalRunId } : {}) }), signal: AbortSignal.timeout(10_000) });
     if (!response.ok) throw new Error(`UNKNOWN_SUBMIT_RECORD_FAILED_${response.status}`);
   }
+  /** Persist the backend-issued run ID for an attempt under its fencing token. */
+  async saveReceipt(ctx: AttemptContext, receipt: Receipt) {
+    const body = JSON.stringify({ fencingToken: ctx.fencingToken, externalRunId: receipt.externalRunId });
+    let lastError: unknown;
+    // At most one retry, only on transport loss or 5xx. The body and token are
+    // identical across attempts so the API can deduplicate by ID.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await fetch(`${this.url(ctx)}/receipt`, { method:'POST', headers:this.headers(), body, signal: AbortSignal.timeout(10_000) });
+        if (response.status === 200) return; // confirmed persistence
+        // 501: explicit unsupported API — handle before the generic 5xx branch so
+        // it never retries with a second POST. Route to unknown after one POST.
+        if (response.status === 501) throw new ExternalRunUnknownError('RECEIPT_UNSUPPORTED_501', receipt.externalRunId);
+        if (response.status >= 500) { lastError = new Error(`RECEIPT_SAVE_${response.status}`); continue; }
+        // 4xx: explicit rejection, no retry. Do not treat as proof that external
+        // generation is absent — route to unknown instead. (501 handled above.)
+        throw new ExternalRunUnknownError(`RECEIPT_REJECTED_${response.status}`, receipt.externalRunId);
+      } catch (error) {
+        if (error instanceof ExternalRunUnknownError) throw error;
+        lastError = error; // transport loss or timeout: retry once with same body
+      }
+    }
+    // Two consecutive failures: persistence unconfirmed, route to unknown. Do not
+    // leak raw exception messages (may contain sensitive data); use a stable code.
+    throw new ExternalRunUnknownError('RECEIPT_SAVE_UNCONFIRMED', receipt.externalRunId);
+  }
 }

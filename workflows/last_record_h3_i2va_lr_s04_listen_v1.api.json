@@ -1,0 +1,214 @@
+{
+  "92": {
+    "inputs": {
+      "codec": "auto",
+      "video": [
+        "105:91",
+        0
+      ],
+      "format": "auto",
+      "format.codec": "auto",
+      "filename_prefix": "qwendirector/last-record/LR-S04-LISTEN-I2VA-v1"
+    },
+    "class_type": "SaveVideo"
+  },
+  "114": {
+    "inputs": {
+      "image": "LR-S04-DJ-REACTION-01-v2.png"
+    },
+    "class_type": "LoadImage"
+  },
+  "115": {
+    "inputs": {
+      "multiple": 32,
+      "megapixels": 1,
+      "aspect_ratio": "16:9 (Widescreen)"
+    },
+    "class_type": "ResolutionSelector"
+  },
+  "105:6": {
+    "inputs": {
+      "unet_name": "minimax_h3_fl2va_pruned_nvfp4.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader"
+  },
+  "105:10": {
+    "inputs": {
+      "vae": [
+        "105:11",
+        0
+      ],
+      "samples": [
+        "105:14",
+        0
+      ]
+    },
+    "class_type": "VAEDecode"
+  },
+  "105:11": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    },
+    "class_type": "VAELoader"
+  },
+  "105:13": {
+    "inputs": {
+      "type": "minimax",
+      "device": "default",
+      "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+    },
+    "class_type": "CLIPLoader"
+  },
+  "105:14": {
+    "inputs": {
+      "noise": [
+        "105:15",
+        0
+      ],
+      "guider": [
+        "105:16",
+        0
+      ],
+      "sigmas": [
+        "105:127",
+        1
+      ],
+      "sampler": [
+        "105:17",
+        0
+      ],
+      "latent_image": [
+        "105:104",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced"
+  },
+  "105:15": {
+    "inputs": {
+      "noise_seed": 8111717
+    },
+    "class_type": "RandomNoise"
+  },
+  "105:16": {
+    "inputs": {
+      "model": [
+        "105:127",
+        0
+      ],
+      "conditioning": [
+        "105:104",
+        0
+      ]
+    },
+    "class_type": "BasicGuider"
+  },
+  "105:17": {
+    "inputs": {
+      "sampler_name": "euler"
+    },
+    "class_type": "KSamplerSelect"
+  },
+  "105:23": {
+    "inputs": {
+      "vae": [
+        "105:24",
+        0
+      ],
+      "samples": [
+        "105:14",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio"
+  },
+  "105:24": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader"
+  },
+  "105:91": {
+    "inputs": {
+      "fps": 24,
+      "audio": [
+        "105:23",
+        0
+      ],
+      "codec": "none",
+      "images": [
+        "105:10",
+        0
+      ],
+      "bit_depth": 8,
+      "color_space": "sRGB"
+    },
+    "class_type": "CreateVideo"
+  },
+  "105:104": {
+    "inputs": {
+      "vae": [
+        "105:11",
+        0
+      ],
+      "clip": [
+        "105:13",
+        0
+      ],
+      "width": 1344,
+      "height": 768,
+      "length": 124,
+      "prompt": "Production prompt is supplied immutably by the QwenDirector job snapshot for LR-S04 LISTEN action.",
+      "first_frame": [
+        "114",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ImageToVideo"
+  },
+  "105:107": {
+    "inputs": {
+      "values.a": [
+        "105:111",
+        0
+      ],
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17"
+    },
+    "class_type": "ComfyMathExpression"
+  },
+  "105:111": {
+    "inputs": {
+      "value": 10
+    },
+    "class_type": "PrimitiveFloat"
+  },
+  "105:127": {
+    "inputs": {
+      "nfe": "8",
+      "model": [
+        "105:128",
+        0
+      ],
+      "enabled": true,
+      "pdd_file": "MiniMax-H3-FL2VA-Acc-8Step.safetensors",
+      "partition": "",
+      "on_off_grid": "error",
+      "head_strength": 1,
+      "lora_strength": 1,
+      "partition_check": "error"
+    },
+    "class_type": "MiniMaxH3PDDAccApply"
+  },
+  "105:128": {
+    "inputs": {
+      "model": [
+        "105:6",
+        0
+      ],
+      "shift_audio": 3,
+      "shift_video": 12
+    },
+    "class_type": "MiniMaxH3SigmaShift"
+  }
+}

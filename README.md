@@ -4,6 +4,8 @@
 
 **Статус на 2026-11-16:** QwenDirector содержит локальные project/scene/shot каталоги, workflow revisions, references/Media Pool, ручное job approval, durable worker lifecycle, CAS provenance, H3 event planning и derived timeline. Production readiness и границы подтверждений ведутся в [отдельном аудите](docs/production-readiness-audit.md). Реальная генерация через локальный ComfyUI подтверждалась ранее для отдельных конфигураций; mock E2E и schema preflight сами по себе не доказывают приемку нового пользовательского production workflow. Модель и workflow следующего клипа не зафиксированы: AI-Everywhere начинается заново с новым сценарием и аудиотреком.
 
+**Сверка 2026-12-05 на Omarchy (HEAD `324d183` + локальные изменения):** API и storage отвечают, comfyui недоступен; smoke reconcile прошли на временной PostgreSQL. Подробности — [аудит 5 декабря](docs/homelab-audit-2026-12-05.md) и [контракт адаптера](docs/workflow-adapter-contract.md).
+
 H3 event plans и монтажная timeline — производные структуры внутри существующей модели Project → Scene → Shot. Event/audio timing без подтверждённого источника отображается как непроверенный и не запускает generation автоматически.
 
 ## Начать здесь

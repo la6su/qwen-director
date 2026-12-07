@@ -150,7 +150,7 @@ try {
   assert.ok(attemptRow, 'attempt row must exist');
   assert.equal(attemptRow.state, 'unknown', 'attempt must be unknown');
   assert.equal(Number(attemptRow.heartbeat_seq), 2, 'two heartbeats: pre-submit and pre-poll');
-  assert.equal(attemptRow.external_run_id, null, 'markUnknown writes error_detail only, not external_run_id column');
+  assert.equal(attemptRow.external_run_id, backendRunId, 'markUnknown persists the exact backend ID byte-for-byte in external_run_id');
 
   const jobRow = (await pool.query('select state from jobs where id=$1', [jobId])).rows[0];
   assert.ok(jobRow, 'job row must exist');

@@ -1,6 +1,6 @@
 # AI EVERYWHERE / THE LAST RECORD — актуальная документация клипа
 
-**Дата сверки:** 2026-11-17. **Этап:** литературный сценарий `05` остаётся DRAFT и должен быть прочитан пользователем перед storyboard/shot-by-shot generation; продолжаются независимая документационная сверка, reference research и исправление причинно-следственных/технических несостыковок. Hero и DJ portraits — принятые пользователем identity anchors. Shop imagery и S02 visual experiments остаются кандидатами, не утверждёнными кадрами. Детальные receipts/QC: [30-production-readiness-and-storyboard-v1.md](30-production-readiness-and-storyboard-v1.md), scene refs — [31-scene-reference-completion.md](31-scene-reference-completion.md). Полного storyboard, picture-locked EDL и финального экспорта нет.
+**Дата сверки:** 2026-11-18. **Этап:** литературный сценарий `05` остаётся DRAFT; после повторного замечания пользователя клубная сцена пересобрана в `43` без визуального повтора handoff. Новый подход ещё не утверждён пользователем. Hero и DJ portraits — принятые пользователем identity anchors. Shop imagery и S02 visual experiments остаются кандидатами, не утверждёнными кадрами. Детальные receipts/QC: [30-production-readiness-and-storyboard-v1.md](30-production-readiness-and-storyboard-v1.md), scene refs — [31-scene-reference-completion.md](31-scene-reference-completion.md). Полного storyboard, picture-locked EDL и финального экспорта нет.
 
 
 > **LR-S03 intro approved:** пользователь утвердил `The_Last_Record_Storefront.png` (1672×941, SHA-256 `f78f044f47299fddcb703204d371bae59bf000bdf312937b30739a7e3b8169c5`, QD AssetVersion `318def94-a89c-4b75-bb34-6fff230eeb45`). Это единственный текущий approved storefront reference. Сохранить вывеску и наклеенные велостойки; наружная стойка с афишами исключена. Предыдущие фасадные композиты не использовать как выбранный дизайн.
@@ -17,7 +17,7 @@
 - Он хочет сам поставить работу перед пожилым владельцем-DJ и получить признание как автор.
 - DJ давно знает героя и до закрытия ищет, кому передать пост. Услышав трек, он доверяет герою собственный назначенный клубный выход.
 - Этот выход — последний в карьере DJ. Этой ночью он уходит из DJ-сцены и передаёт герою свой пост.
-- В магазине герой сам ставит пластинку на клиентский listening deck; DJ слушает. Единственная передача места за booth происходит в клубе.
+- В магазине герой сам ставит пластинку на клиентский listening deck; DJ слушает и решает уступить свой последний назначенный клубный выход. Клуб не повторяет физический handoff кадром: он начинается, когда герой уже ведёт этот сет.
 - В клубе музыка героя сама обосновывает передачу; он принимает пост, читает зал и ведёт сет. Толпа отвечает разными людьми и не движется синхронно.
 - Исходный master MP3 неприкосновенен; базовый вариант непрерывный. Клубную room perspective и ручное продление инструментальной части можно проверить на копии таймлайна, не меняя исходник; игла не вызывает ложный restart.
 - Тема — преемственность ремесла и сообщества между эпохами и инструментами. Винил и AI не противопоставлены лозунгом; смена поколений показана через передачу реального поста и последующее действие героя.
@@ -45,6 +45,18 @@
 | `26-documentation-conformance-audit.md` | Проверка документов и проект/runtime receipt | Аудит |
 | `27-h3-fun-controlnet-union-2.0-integration.md` | Локальная интеграция ControlNet и matched A/B тест | Технический тест; оба видео unselected |
 | `28-record-shop-prop-reference-plan.md` | Обложки, винил и дека; просмотр реальных shop outputs и интернет-референсы | Research/preflight, не storyboard |
+| `33-resolution-and-secret-sauce-workflow-audit.md` | SecretSauce 4K, Ref2VA 1/1.5 MP сравнение, SelfLift/DLSS5 следующий шаг | Просмотренные QC-кандидаты, не selected takes |
+| `34-club-sequence-storyboard-plan-v1.md` | Предварительная драматургическая блокировка клубной сцены | Композиционный generation-подход superseded после QC |
+| `35-club-sequence-approach-reset-and-qc-2026-11-17.md` | QC двух S06 image-edit попыток и причины reject | Ни один output не выбран; зафиксирован reset метода |
+| `36-club-storyboard-coverage-reset-v2.md` | Отклонённая попытка заменить пустой зал более дробным coverage | Не использовать как storyboard или generation plan; повторяет прежнюю постановку |
+| `37-club-scene-direction-v1.md` | Архив ошибочной постановки: DJ играет уступаемый сет | SUPERSEDED; не использовать |
+| `38-club-shot-bible-preview-v1.md` | Архив shot bible с той же ошибкой и повторяющейся дековой мизансценой | SUPERSEDED; не использовать |
+| `39-club-sequence-redirection-v2.md` | Исправленная причинная и музыкальная постановка клубного финала | DRAFT; клуб начинается на музыкальном возврате, геометрия не выбрана |
+| `40-club-storyboard-coverage-v2.md` | Отклонённая текстовая storyboard-coverage, сохранена для provenance | SUPERSEDED пользователем; не использовать как storyboard/prompt source |
+| `41-club-action-first-storyboard-v3.md` | Отклонённая клубная постановка; сохранена для истории решений | REJECTED; не использовать как storyboard/prompt source |
+| `42-club-scene-reset-v4.md` | Предыдущая клубная редакция, повторявшая handoff у деки | SUPERSEDED; provenance only |
+| `43-club-scene-action-reset-v5.md` | Клубный финал без повторного handoff: виниловая рифма, герой уже ведёт занятый зал, монтаж реакций и решений | DRAFT; окна candidate, occupied sources ещё проверить под отдельные планы |
+| `45-top-down-camera-maps-v1.md` | Схемы сверху для трёх актов: блокинг, оси, направления, позиции камер и lens intent | DRAFT; карты для режиссуры, не image inputs и не план реальных помещений |
 
 ## Архив и provenance
 
