@@ -1,4 +1,4 @@
-export type WorkbenchPromptKind = 'actor' | 'scene' | 'prop' | 'layout' | 'image-edit' | 'image-generate' | 'refmod-create';
+export type WorkbenchPromptKind = 'actor' | 'scene' | 'prop' | 'layout' | 'image-edit' | 'image-generate' | 'refmod-create' | 'video-enhance';
 
 /** Resolve the positive prompt sent to a workbench graph. Image generation uses
  * its dedicated prompt field verbatim; other workbenches use the compiled brief.

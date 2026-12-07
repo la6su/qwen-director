@@ -25,25 +25,69 @@ function canonicalJson(value: unknown): string {
   return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
 }
 
+/** Marker inserted between reasoning segments when a reasoning-only completion is kept as diagnostic output. */
+const REASONING_SEPARATOR = '--- qwendirector:reasoning_fallback ---';
+
+/** Per-request deadline for artifact download during collection; bounded so a stalled body cannot hang the worker. */
+const COMFY_COLLECT_FETCH_TIMEOUT_MS = Number(process.env.QWEN_COMFY_COLLECT_TIMEOUT_MS ?? 300_000);
+
+/** fetch with a hard deadline covering connect, headers and body transfer so a hung stream cannot stall collection. */
+async function fetchWithTimeout(url: string): Promise<Response> {
+  return await fetch(url, { signal: AbortSignal.timeout(COMFY_COLLECT_FETCH_TIMEOUT_MS) });
+}
+
 export class LlamaCompletionExecutor {
   constructor(
     private readonly baseUrl = process.env.QWEN_LLAMA_URL ?? 'http://127.0.0.1:8081',
     private readonly model = process.env.QWEN_LLAMA_MODEL ?? 'qwen3.8-flash-next',
     private readonly apiKey = process.env.QWEN_LLAMA_API_KEY ?? '',
     private readonly maxTokens = Number(process.env.QWEN_LLAMA_MAX_TOKENS ?? 64),
+    private readonly temperature = Number(process.env.QWEN_LLAMA_TEMPERATURE ?? 0),
+    private readonly timeoutMs = Number(process.env.QWEN_LLAMA_TIMEOUT_MS ?? 120_000),
+    private readonly thinking = (process.env.QWEN_LLAMA_THINKING ?? 'auto').toLowerCase(),
   ) {}
+  /** llama.cpp chat-template switch for reasoning models. 'auto' keeps the request shape unchanged. */
+  private thinkingKwargs(): Record<string, boolean> | undefined {
+    if (this.thinking === 'auto') return undefined;
+    const key = (process.env.QWEN_LLAMA_THINKING_KEY ?? (/qwen3|qwq|deepseek|glm/i.test(this.model) ? 'enable_thinking' : 'thinking')).trim();
+    if (!key) throw new Error('LLAMA_THINKING_KEY_CONFIG_INVALID');
+    return { [key]: this.thinking === 'on' };
+  }
   private headers(): Record<string,string> { const headers: Record<string,string> = {'content-type':'application/json'}; if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`; return headers; }
-  async prepare(ctx: AttemptContext) { if (!ctx.planHash) throw new Error('INVALID_PLAN'); }
+  async prepare(ctx: AttemptContext) {
+    if (!ctx.planHash) throw new Error('INVALID_PLAN');
+    if (!Number.isSafeInteger(this.maxTokens) || this.maxTokens < 1) throw new Error('LLAMA_MAX_TOKENS_CONFIG_INVALID');
+    if (!Number.isFinite(this.temperature) || this.temperature < 0 || this.temperature > 2) throw new Error('LLAMA_TEMPERATURE_CONFIG_INVALID');
+    if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1000) throw new Error('LLAMA_TIMEOUT_CONFIG_INVALID');
+    if (!['auto', 'on', 'off'].includes(this.thinking)) throw new Error('LLAMA_THINKING_CONFIG_INVALID');
+  }
   async submit(ctx: AttemptContext) {
     const prompt = typeof ctx.plan?.prompt === 'string' ? ctx.plan.prompt : `[qwendirector:${ctx.jobId}]`;
-    const r = await fetch(`${this.baseUrl}/v1/chat/completions`, { method:'POST', headers:this.headers(), body:JSON.stringify({model: this.model, messages:[{role:'user', content:prompt}], max_tokens:this.maxTokens, temperature:0}), signal: AbortSignal.timeout(Number(process.env.QWEN_LLAMA_TIMEOUT_MS ?? 120_000)) });
+    const kwargs = this.thinkingKwargs();
+    const r = await fetch(`${this.baseUrl}/v1/chat/completions`, { method:'POST', headers:this.headers(), body:JSON.stringify({model: this.model, messages:[{role:'user', content:prompt}], max_tokens:this.maxTokens, temperature:this.temperature, ...(kwargs ? { chat_template_kwargs: kwargs } : {})}), signal: AbortSignal.timeout(this.timeoutMs) });
     if (!r.ok) { const detail = await r.text().catch(() => ''); throw new Error(`LLAMA_SUBMIT_${r.status}${detail ? `:${detail.slice(0,500)}` : ''}`); }
-    const body = await r.json() as { choices?: Array<{ text?: string; message?: { content?: string } }> };
+    const body = await r.json() as { model?: string; choices?: Array<{ text?: string; finish_reason?: string; message?: { content?: string; reasoning_content?: string; thinking_content?: string } }> };
     const choice = body.choices?.[0];
-    return { externalRunId: ctx.attemptId, text: choice?.message?.content ?? choice?.text ?? '' };
+    const message = choice?.message ?? {};
+    const primary = typeof message.content === 'string' ? message.content : (typeof choice?.text === 'string' ? choice.text : '');
+    const reasoning = [message.reasoning_content, message.thinking_content].filter((part): part is string => typeof part === 'string' && part.trim().length > 0);
+    const usedFallback = primary.trim().length === 0 && reasoning.length > 0;
+    return {
+      externalRunId: ctx.attemptId,
+      text: usedFallback ? reasoning.join(`\n\n${REASONING_SEPARATOR}\n\n`) : primary,
+      contentSource: usedFallback ? 'reasoning_fallback' : 'message.content',
+      finishReason: choice?.finish_reason ?? null,
+      model: body.model ?? this.model,
+      maxTokens: this.maxTokens,
+    };
   }
-  async poll() { return { state:'succeeded' as const }; }
-  async collect(receipt: {externalRunId:string; text?: string}) { return { adapter:'llama.cpp', externalRunId:receipt.externalRunId, outputs: [{ logicalName:'completion.txt', mimeType:'text/plain', contentBase64: Buffer.from(receipt.text ?? '').toString('base64') }] }; }
+  async poll(receipt: {externalRunId?: string; text?: string; finishReason?: string | null; maxTokens?: number}) {
+    const budget = receipt?.maxTokens ?? this.maxTokens;
+    if (receipt?.finishReason === 'length' && process.env.QWEN_LLAMA_ALLOW_TRUNCATED !== '1') return { state:'failed' as const, error:`LLAMA_OUTPUT_TRUNCATED_BY_MAX_TOKENS:max_tokens=${budget}` };
+    if (String(receipt?.text ?? '').trim().length === 0 && process.env.QWEN_LLAMA_ALLOW_EMPTY !== '1') return { state:'failed' as const, error:`LLAMA_EMPTY_COMPLETION:max_tokens=${budget}` };
+    return { state:'succeeded' as const };
+  }
+  async collect(receipt: {externalRunId:string; text?: string; contentSource?: string; finishReason?: string | null; model?: string; maxTokens?: number}) { return { adapter:'llama.cpp', externalRunId:receipt.externalRunId, contentSource:receipt.contentSource ?? 'message.content', finishReason:receipt.finishReason ?? null, model:receipt.model ?? this.model, maxTokens:receipt.maxTokens ?? this.maxTokens, outputs: [{ logicalName:'completion.txt', mimeType:'text/plain', contentBase64: Buffer.from(receipt.text ?? '').toString('base64') }] }; }
 }
 
 export class ComfyPromptExecutor {
@@ -114,13 +158,20 @@ export class ComfyPromptExecutor {
   }
   async prepare(ctx: AttemptContext) {
     if (!ctx.planHash || !Object.keys(this.workflow).length) throw new Error('INVALID_WORKFLOW_PLAN');
+    console.info(`[worker] Comfy profile prepare started for job ${ctx.jobId}, attempt ${ctx.attemptId}`);
     const boundary = validateH3Workflow(this.workflow as any);
-    await preflightH3Runtime(this.baseUrl, this.workflow as any);
+    try {
+      await preflightH3Runtime(this.baseUrl, this.workflow as any);
+    } catch (error) {
+      throw new Error(`COMFY_PROFILE_PREFLIGHT_FAILED:${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
     this.preparedEvidence = await this.captureExecutionEvidence(ctx, boundary);
+    console.info(`[worker] Comfy profile prepare passed for job ${ctx.jobId}, attempt ${ctx.attemptId}`);
   }
   async submit(ctx: AttemptContext) {
     const promptId = ctx.attemptId;
     let response: Response;
+    console.info(`[worker] Comfy submit started for job ${ctx.jobId}, attempt ${ctx.attemptId}`);
     try {
       response = await fetch(`${this.baseUrl}/prompt`, { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({prompt:this.workflow, prompt_id:promptId, client_id:`qwendirector-${ctx.attemptId}`}), signal:AbortSignal.timeout(30_000) });
     } catch {
@@ -228,9 +279,22 @@ export class ComfyPromptExecutor {
           const extension = filename.toLowerCase().split('.').pop() ?? '';
           const videoMime = extension === 'mp4' ? 'video/mp4' : extension === 'webm' ? 'video/webm' : extension === 'mov' ? 'video/quicktime' : extension === 'mkv' ? 'video/x-matroska' : undefined;
           if (boundary && ['videos', 'gifs'].includes(field) && !videoMime) throw new Error(`COMFY_H3_VIDEO_FORMAT_UNSUPPORTED:${extension || 'missing'}`);
-          const response = await fetch(`${this.baseUrl}/view?${query}`);
-          if (!response.ok) throw new Error(`COMFY_OUTPUT_${response.status}`);
-          const bytes = new Uint8Array(await response.arrayBuffer());
+          // The render already succeeded (/history confirmed it), so a failed artifact download is not a
+          // failed generation: surface the backend-issued run ID via ComfyRunUnknownError so execute() calls
+          // hooks.unknown and persists receipt.externalRunId for manual reconciliation. Never resubmit the graph.
+          let response: Response;
+          let bytes: Uint8Array;
+          try {
+            response = await fetchWithTimeout(`${this.baseUrl}/view?${query}`);
+            if (!response.ok) throw new Error(`COMFY_OUTPUT_${response.status}`);
+            // arrayBuffer() also throws on a truncated/aborted body stream.
+            bytes = new Uint8Array(await response.arrayBuffer());
+          } catch (error) {
+            throw new ComfyRunUnknownError(
+              `COMFY_VIEW_DOWNLOAD_FAILED:${extension || 'unknown'}:${error instanceof Error ? error.message : String(error)}`.slice(0, 1000),
+              receipt.externalRunId,
+            );
+          }
           const mimeType = videoMime ?? (field === 'gifs' && extension === 'gif' ? 'image/gif' : field === 'images' ? (extension === 'jpg' || extension === 'jpeg' ? 'image/jpeg' : extension === 'webp' ? 'image/webp' : extension === 'avif' ? 'image/avif' : 'image/png') : field === 'audio' ? 'audio/wav' : 'application/octet-stream');
           files.push({ logicalName: `comfy-${nodeId}-${index}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`, mimeType, contentBase64: Buffer.from(bytes).toString('base64'), outputNodeId: nodeId });
         }
