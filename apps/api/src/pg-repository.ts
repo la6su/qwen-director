@@ -156,23 +156,72 @@ export class PgAttemptRepository {
   }
 
   async markUnknown(attemptId: string, fencingToken: number, error: unknown, externalRunId?: string) {
+    // A valid backend ID (non-empty after trim, at most 512 chars) is persisted
+    // byte-for-byte into attempts.external_run_id — never trimmed, never coerced.
+    // Invalid or absent IDs are simply not written. The error_detail keeps the
+    // existing compatible format computed exactly as before:
+    // typeof externalRunId === 'string' ? externalRunId.trim() : '' — with no
+    // 512-char limit (backward compatibility); the 512 bound constrains only the
+    // ID column. The first/late unknown always writes error_detail and error_at
+    // and moves the job to reconciling; a repeat of the same ID with a non-empty
+    // error_detail is rejected as before, changing nothing.
+    const validRunId = typeof externalRunId === 'string' && externalRunId.trim() && externalRunId.length <= 512 ? externalRunId : null;
+    const runId = typeof externalRunId === 'string' ? externalRunId.trim() : '';
+    const detail = [String(error).slice(0, 4000), runId ? `externalRunId=${runId}` : ''].filter(Boolean).join(' ');
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      // Row lock first: concurrent markUnknown/receipt calls for the same attempt
+      // serialize, so the null -> ID transition and conflict checks cannot interleave.
+      await client.query('select id from attempts where id=$1 for update', [attemptId]);
       // Keep the backend-issued run ID with the uncertain attempt so manual
-      // reconciliation can find the actual run instead of guessing.
-      const runId = typeof externalRunId === 'string' ? externalRunId.trim() : '';
-      const detail = [String(error).slice(0, 4000), runId ? `externalRunId=${runId}` : ''].filter(Boolean).join(' ');
-      // Reconciliation can mark the attempt unknown before its worker reports
-      // the backend receipt. Fill that empty record once, under the same token.
-      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now()
+      // reconciliation can find the actual run instead of guessing. A stored ID
+      // is never overwritten: only null -> ID or an exact repeat of the same ID
+      // passes the column guard; a conflicting ID rejects the whole operation
+      // before any state, error_detail or job change (transaction rollback).
+      const row = (await client.query(`update attempts set state='unknown',error_detail=$3,error_at=now(),
+        external_run_id=case when $4::text is null then external_run_id
+          when external_run_id is null or external_run_id=$4 then $4
+          else null end
         where id=$1 and fencing_token=$2 and (state in ('leased','running')
-          or (state='unknown' and error_detail is null and $4::boolean)) returning job_id`,
-        [attemptId, fencingToken, detail, Boolean(runId)])).rows[0];
+          or (state='unknown' and error_detail is null and $5::boolean))
+          and ($4::text is null or external_run_id is null or external_run_id=$4) returning job_id`,
+        // Late unknown after reconcileExpired accepts any non-empty trimmed ID:
+        // the 512 bound constrains only external_run_id, never the late-unknown
+        // acceptance gate (previously Boolean(runId)).
+        [attemptId, fencingToken, detail, validRunId, Boolean(runId)])).rows[0];
       if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
       await client.query("update jobs set state='reconciling' where id=$1", [row.job_id]);
       await client.query('COMMIT');
       return { attemptId, jobId:row.job_id, state:'unknown' };
+    } catch (error) { await client.query('ROLLBACK'); throw error; }
+    finally { client.release(); }
+  }
+
+  // Persist the backend-issued run ID for an uncertain attempt. The receipt is
+  // only accepted while the worker still holds a live lease under the same
+  // fencing token: null -> non-empty ID once, or an idempotent repeat of the
+  // very same ID. A different ID, wrong token, terminal state or expired lease
+  // is rejected without overwriting anything. The value stays a plain string —
+  // arbitrary backend IDs are preserved verbatim, never coerced to UUIDs. It is
+  // not written to error_detail and does not touch state or heartbeat_seq.
+  async recordExternalRunId(attemptId: string, fencingToken: number, externalRunId: unknown) {
+    if (typeof externalRunId !== 'string') throw new Error('INVALID_EXTERNAL_RUN_ID');
+    if (!externalRunId.trim() || externalRunId.length > 512) throw new Error('INVALID_EXTERNAL_RUN_ID');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Row lock first: concurrent receipts for the same attempt serialize, so
+      // the null -> ID transition and idempotent repeats cannot interleave.
+      await client.query('select id from attempts where id=$1 for update', [attemptId]);
+      const row = (await client.query(`update attempts set external_run_id=$3
+        where id=$1 and fencing_token=$2 and state in ('leased','running')
+          and lease_expires_at > clock_timestamp()
+          and (external_run_id is null or external_run_id=$3)
+        returning job_id,external_run_id`, [attemptId, fencingToken, externalRunId])).rows[0];
+      if (!row) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
+      await client.query('COMMIT');
+      return { attemptId, jobId: row.job_id, externalRunId: row.external_run_id };
     } catch (error) { await client.query('ROLLBACK'); throw error; }
     finally { client.release(); }
   }
@@ -187,12 +236,19 @@ export class PgAttemptRepository {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      const row = (await client.query("select job_id,state from attempts where id=$1 for update", [attemptId])).rows[0];
+      const row = (await client.query("select job_id,state,external_run_id from attempts where id=$1 for update", [attemptId])).rows[0];
       if (!row || row.state !== 'unknown') throw new Error('INVALID_RECONCILE_STATE');
       const next = decision === 'success' ? 'succeeded' : 'failed';
       if (decision === 'success') {
         if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('RECONCILE_MANIFEST_REQUIRED');
         const candidate = manifest as Record<string, unknown>;
+        // When the backend receipt was recorded for this attempt, manual success
+        // must prove it reconciles that exact run: the manifest ID has to equal
+        // the stored string byte-for-byte (no trim), checked before any manifest
+        // or asset write and state change. Without a stored ID the legacy path
+        // keeps accepting any non-empty trimmed ID.
+        const storedRunId = typeof row.external_run_id === 'string' ? row.external_run_id : null;
+        if (storedRunId !== null && candidate.externalRunId !== storedRunId) throw new Error('EXTERNAL_RUN_ID_MISMATCH');
         if (typeof candidate.externalRunId !== 'string' || !candidate.externalRunId.trim()) throw new Error('RECONCILE_EXTERNAL_RUN_ID_REQUIRED');
         if (!Array.isArray(candidate.outputs) || candidate.outputs.length === 0) throw new Error('RECONCILE_OUTPUTS_REQUIRED');
         const outputs = candidate.outputs.map((output) => {
@@ -210,7 +266,9 @@ export class PgAttemptRepository {
           if (existing && existing.asset_version_id !== output.assetVersionId) throw new Error('RECONCILE_OUTPUT_ASSET_MISMATCH');
           if (!existing) await client.query('insert into attempt_assets(attempt_id,asset_version_id,logical_name) values($1,$2,$3)', [attemptId, output.assetVersionId, output.logicalName]);
         }
-        const reconciledManifest = { externalRunId:candidate.externalRunId.trim(), reconciledBy:actor, outputs };
+        // Stored receipt IDs are kept verbatim (never trimmed); legacy attempts
+        // without a stored ID keep the existing trim behavior.
+        const reconciledManifest = { externalRunId:storedRunId !== null ? candidate.externalRunId : candidate.externalRunId.trim(), reconciledBy:actor, outputs };
         const hash = manifestHash(reconciledManifest);
         await client.query('insert into attempt_manifests(attempt_id,manifest_hash,manifest) values($1,$2,$3)', [attemptId, hash, reconciledManifest]);
       }
@@ -257,7 +315,7 @@ export class PgAttemptRepository {
   }
 
   async listAttempts(jobId: string) {
-    const result = await this.pool.query(`select id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at,heartbeat_seq,error_detail,created_at,error_at
+    const result = await this.pool.query(`select id,job_id,node_id,fencing_token,attempt_key,state,lease_expires_at,heartbeat_seq,error_detail,external_run_id,created_at,error_at
       from attempts where job_id=$1 order by created_at desc`, [jobId]);
     return result.rows;
   }
@@ -465,7 +523,7 @@ export class PgAttemptRepository {
     return { ...project, scenes: timeline, jobs, assets };
   }
   async getJobResult(jobId: string) {
-    const result = await this.pool.query(`select a.id as attempt_id,a.state as attempt_state,a.error_detail,m.manifest_hash,m.manifest,so.asset_version_id as selected_asset_version_id,so.selected_by,so.selected_at,
+    const result = await this.pool.query(`select a.id as attempt_id,a.state as attempt_state,a.error_detail,a.external_run_id,m.manifest_hash,m.manifest,so.asset_version_id as selected_asset_version_id,so.selected_by,so.selected_at,
       coalesce(jsonb_agg(jsonb_build_object('id',av.id,'logicalName',aa.logical_name,'sha256',av.sha256,'mimeType',av.mime_type,'byteSize',av.byte_size,'storageKey',av.storage_key,'provenance',av.provenance,'asset_kind',av.asset_kind,'tags',av.tags,'selectable',${selectableOutputExists('a.job_id', 'av.id')}) order by aa.logical_name) filter (where av.id is not null),'[]'::jsonb) as assets
       from attempts a left join attempt_manifests m on m.attempt_id=a.id left join job_selected_outputs so on so.job_id=a.job_id left join attempt_assets aa on aa.attempt_id=a.id left join asset_versions av on av.id=aa.asset_version_id
       where a.job_id=$1 group by a.id,m.manifest_hash,m.manifest,so.asset_version_id,so.selected_by,so.selected_at order by a.created_at desc limit 1`, [jobId]);
@@ -590,5 +648,185 @@ export class PgAttemptRepository {
     const result = await this.pool.query(`insert into asset_versions(id,sha256,byte_size,mime_type,storage_key,provenance,asset_kind,tags) values($1,$2,$3,$4,$5,$6,$7,$8)
       on conflict(sha256) do update set sha256=excluded.sha256 returning id,sha256,byte_size,mime_type,storage_key`, [randomUUID(), blob.sha256, blob.byteSize, blob.mimeType, blob.storageKey, { actor, logicalName, source:'operator-import', assetKind, tags, derivedFromAssetVersionIds }, assetKind, JSON.stringify(tags)]);
     return { assetVersionId: result.rows[0].id, logicalName, ...blob };
+  }
+
+  // Claim-gate control (migrations 027/028): singleton public.director_claim_gate(id=1)
+  // plus append-only audit log public.director_claim_gate_events. The gate only blocks
+  // NEW attempt inserts via the BEFORE INSERT trigger; it never touches jobs/node/attempt
+  // rows and never waits for running work. These two methods are the sole programmatic
+  // write path: a short transaction, idempotent by requestId (event id = requestId),
+  // serialized by SELECT ... FOR UPDATE on the singleton row. actor is stored as the
+  // original label (not an identity credential); validation runs before any query so
+  // invalid input never opens a transaction or changes gate/events.
+  async getClaimGate(): Promise<{ paused: boolean }> {
+    const result = await this.pool.query('select paused from public.director_claim_gate where id=1');
+    if (!result.rowCount) throw new Error('CLAIM_GATE_MISSING');
+    return { paused: Boolean(result.rows[0].paused) };
+  }
+
+  async setClaimGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
+    // Strict validation BEFORE any query: paused must be exactly boolean, actor a
+    // non-empty trimmed string of at most 128 chars (same bound as the events-table
+    // check constraint), requestId a canonical UUID. The stored actor is the original
+    // label — never trimmed, never coerced. Invalid input -> INVALID_CLAIM_GATE_REQUEST
+    // with no transaction and no gate/event change.
+    if (!input || typeof input !== 'object') throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    const { paused, actor, requestId } = input as { paused?: unknown; actor?: unknown; requestId?: unknown };
+    if (typeof paused !== 'boolean') throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_CLAIM_GATE_REQUEST');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent toggles on the singleton row; a missing gate row is a
+      // system fault -> CLAIM_GATE_MISSING, nothing changes.
+      const gate = await client.query('select paused from public.director_claim_gate where id=1 for update');
+      if (!gate.rowCount) throw new Error('CLAIM_GATE_MISSING');
+      // Idempotency by event id: a repeat of the very same requestId with identical
+      // content updates/inserts nothing and returns the CURRENT gate state (which may
+      // have changed after the original call) + replayed:true. A different paused or
+      // actor under the same requestId -> IDEMPOTENCY_CONFLICT, nothing changes.
+      const event = await client.query('select paused, actor from public.director_claim_gate_events where id=$1', [requestId]);
+      if (event.rowCount) {
+        const prior = event.rows[0];
+        if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
+        await client.query('COMMIT');
+        return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
+      }
+      // Gate UPDATE and event INSERT commit together in this one short transaction;
+      // any error rolls both back. No jobs/node/attempt rows are touched.
+      await client.query('update public.director_claim_gate set paused=$1 where id=1', [paused]);
+      await client.query('insert into public.director_claim_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
+      await client.query('COMMIT');
+      return { paused, replayed: false, requestId };
+    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+  }
+
+  // Intake-gate control (migration 029): singleton public.director_intake_gate(id=1)
+  // plus append-only audit log public.director_intake_gate_events. The gate blocks
+  // NEW inserts into jobs/approvals and queue transitions via BEFORE triggers; it never
+  // touches jobs/approval rows itself and never waits for running work. These two methods
+  // are one programmatic write path: a short transaction, idempotent by requestId
+  // (event id = requestId), serialized by SELECT ... FOR UPDATE on the singleton row.
+  // actor is stored as the original label (not an identity credential); validation runs
+  // before any query so invalid input never opens a transaction or changes gate/events.
+  async getIntakeGate(): Promise<{ paused: boolean }> {
+    const result = await this.pool.query('select paused from public.director_intake_gate where id=1');
+    if (!result.rowCount) throw new Error('INTAKE_GATE_MISSING');
+    return { paused: Boolean(result.rows[0].paused) };
+  }
+
+  async setIntakeGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
+    // Strict validation BEFORE any query: paused must be exactly boolean, actor a
+    // non-empty trimmed string of at most 128 chars (same bound as the events-table
+    // check constraint), requestId a canonical UUID. The stored actor is the original
+    // label — never trimmed, never coerced. Invalid input -> INVALID_INTAKE_GATE_REQUEST
+    // with no transaction and no gate/event change.
+    if (!input || typeof input !== 'object') throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    const { paused, actor, requestId } = input as { paused?: unknown; actor?: unknown; requestId?: unknown };
+    if (typeof paused !== 'boolean') throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_INTAKE_GATE_REQUEST');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Serialize concurrent toggles on the singleton row; a missing gate row is a
+      // system fault -> INTAKE_GATE_MISSING, nothing changes. Only the intake gate
+      // row is locked — no jobs/approvals rows are touched or blocked.
+      const gate = await client.query('select paused from public.director_intake_gate where id=1 for update');
+      if (!gate.rowCount) throw new Error('INTAKE_GATE_MISSING');
+      // Idempotency by event id: a repeat of the very same requestId with identical
+      // content updates/inserts nothing and returns the CURRENT gate state (which may
+      // have changed after the original call) + replayed:true. A different paused or
+      // actor under the same requestId -> IDEMPOTENCY_CONFLICT, nothing changes.
+      const event = await client.query('select paused, actor from public.director_intake_gate_events where id=$1', [requestId]);
+      if (event.rowCount) {
+        const prior = event.rows[0];
+        if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
+        await client.query('COMMIT');
+        return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
+      }
+      // Gate UPDATE and event INSERT commit together in this one short transaction;
+      // any error rolls both back. No jobs/approvals rows are touched.
+      await client.query('update public.director_intake_gate set paused=$1 where id=1', [paused]);
+      await client.query('insert into public.director_intake_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
+      await client.query('COMMIT');
+      return { paused, replayed: false, requestId };
+    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+  }
+
+  // Read-only database snapshot for drain observation: ONE SELECT in a single
+  // statement, so statement_timestamp() and all reads share one consistent
+  // statement snapshot (default read committed — no transaction is opened).
+  // Pure read: no writes, no network calls, no external-state analysis, and no
+  // ready/safeToStop verdict. A missing gate row yields null paused (never a
+  // fabricated false); counts cover every existing state of public.jobs and
+  // public.attempts independently — attempts are never filtered by job state;
+  // coalesce(...,'{}'::jsonb) keeps empty tables as {} instead of null.
+  async getDrainSnapshot(): Promise<{
+    capturedAt: string;
+    claimPaused: boolean | null;
+    intakePaused: boolean | null;
+    jobStates: Record<string, number>;
+    attemptStates: Record<string, number>;
+    unknownWithExternalId: number;
+    unknownWithoutExternalId: number;
+    scope: 'database_snapshot_only';
+  }> {
+    const result = await this.pool.query(`
+      select statement_timestamp() as captured_at,
+        (select paused from public.director_claim_gate where id=1) as claim_paused,
+        (select paused from public.director_intake_gate where id=1) as intake_paused,
+        coalesce((select jsonb_object_agg(state::text, n)
+          from (select state, count(*) as n from public.jobs group by state) g), '{}'::jsonb) as job_states,
+        coalesce((select jsonb_object_agg(state::text, n)
+          from (select state, count(*) as n from public.attempts group by state) g), '{}'::jsonb) as attempt_states,
+        (select count(*) from public.attempts where state='unknown' and external_run_id is not null) as unknown_with_external_id,
+        (select count(*) from public.attempts where state='unknown' and external_run_id is null) as unknown_without_external_id
+    `);
+    const row = result.rows[0];
+    return {
+      capturedAt: row.captured_at.toISOString(),
+      claimPaused: row.claim_paused ?? null,
+      intakePaused: row.intake_paused ?? null,
+      jobStates: row.job_states,
+      attemptStates: row.attempt_states,
+      unknownWithExternalId: Number(row.unknown_with_external_id),
+      unknownWithoutExternalId: Number(row.unknown_without_external_id),
+      scope: 'database_snapshot_only',
+    };
+  }
+
+  // Read-only paging over attempts stuck in state='unknown' for manual
+  // reconciliation. ONE SELECT, strictly ordered by the UUID primary key — no
+  // timestamps, so page order is stable and deterministic under concurrent
+  // changes. Each call reads its own statement snapshot: pages are separate
+  // snapshots and this method makes no completeness claim when rows change
+  // between calls. Pure read: no state changes, no backend calls, no writes.
+  // Only attemptId/jobId/hasExternalRunId are returned — external_run_id,
+  // error_detail and user data never leave the database through this method.
+  // The API performs strict validation of limit/cursor; this method re-checks
+  // fail-fast BEFORE any query: limit must be an integer in 1..100 and a
+  // non-null cursor must be a canonical UUID. Invalid input throws without
+  // touching the pool. nextCursor is the id of the last returned row, present
+  // only when at least one further unknown row exists (limit+1 fetched).
+  async listUnknownAttempts(limit: number, cursor: string | null): Promise<{
+    attempts: Array<{ attemptId: string; jobId: string; hasExternalRunId: boolean }>;
+    nextCursor: string | null;
+    scope: 'database_pages_not_snapshot';
+  }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('INVALID_LIMIT');
+    if (cursor !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cursor)) throw new Error('INVALID_CURSOR');
+    const result = await this.pool.query(
+      `select id, job_id, external_run_id is not null as has_external_run_id
+       from public.attempts
+       where state='unknown' and ($1::uuid is null or id > $1::uuid)
+       order by id asc limit $2`,
+      [cursor, limit + 1],
+    );
+    const rows = result.rows;
+    const hasMore = rows.length > limit;
+    const attempts = rows.slice(0, limit).map((row) => ({ attemptId: row.id as string, jobId: row.job_id as string, hasExternalRunId: Boolean(row.has_external_run_id) }));
+    return { attempts, nextCursor: hasMore && attempts.length ? attempts[attempts.length - 1].attemptId : null, scope: 'database_pages_not_snapshot' };
   }
 }

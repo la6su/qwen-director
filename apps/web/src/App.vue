@@ -7,6 +7,7 @@ import AssetWorkbench from './components/AssetWorkbench.vue';
 import PlannerAssist from './components/PlannerAssist.vue';
 import { normalizeComfyWorkflow } from './workflow-import';
 import { compactImageEditReferences } from './image-edit-references';
+import { JobPollController, jobStateLabel } from './job-polling';
 import type { DirectorTimelinePlan, PlannerContinuityAudit, PlannerContinuityContext } from '@qwendirector/contracts/planner';
 import { compileH3BasePrompt, compileH3Ref2VAPrompt, inspectH3Prompt } from '@qwendirector/contracts/prompt';
 import { normalizeH3EventPlan, reviewH3EventCausality, type H3EventPlan } from '@qwendirector/contracts/h3-event-plan';
@@ -124,19 +125,6 @@ const profileRevisions = ref<Array<{revision:number;graph_hash:string;created_at
 const jobs = ref<Array<{id:string;state:string;project_name:string;scene_title:string;shot_title:string;adapter_id:string;plan_hash:string;attempt_id?:string;attempt_state?:string;lease_expires_at?:string;heartbeat_seq?:number;error_detail?:string;created_at?:string}>>([]);
 const jobStateFilter = ref('all');
 const visibleJobs = computed(() => jobStateFilter.value === 'all' ? jobs.value : jobs.value.filter((item) => item.state === jobStateFilter.value));
-const jobStateLabels: Record<string, string> = {
-  awaiting_approval: 'Ожидает утверждения',
-  queued: 'В очереди',
-  leased: 'Назначена',
-  running: 'Выполняется',
-  cancel_requested: 'Отменяется',
-  reconciling: 'Требует проверки',
-  unknown: 'Результат не подтверждён',
-  succeeded: 'Готова',
-  failed: 'Ошибка',
-  cancelled: 'Отменена',
-};
-function jobStateLabel(value: string) { return jobStateLabels[value] ?? value; }
 
 // Routing reason labels — single source of truth for display text.
 const routingReasonLabels: Record<string, string> = {
@@ -160,15 +148,16 @@ const statusLabels: Record<string, string> = {
   'awaiting approval': 'Ожидает утверждения',
   queued: 'В очереди',
   leased: 'Назначена исполнителю',
-  running: 'Генерация…',
-  succeeded: 'Готово',
+  running: 'Выполняется',
+  reconciling: 'Требует проверки',
+  succeeded: 'Готова',
   failed: 'Ошибка',
-  cancelled: 'Отменено',
+  cancelled: 'Отменена',
   error: 'Ошибка',
   'profile ready': 'Профиль готов',
   'profile preflight failed': 'Профиль не прошёл проверку',
 };
-const visibleStatus = computed(() => statusLabels[status.value] ?? status.value);
+const visibleStatus = computed(() => statusLabels[status.value] ?? jobStateLabel(status.value));
 const selectedProfileId = ref('');
 const preflightQualityHint = ref('');
 const preflightOptimizationNodes = ref<string[]>([]);
@@ -446,7 +435,7 @@ async function createJob() {
       return;
     }
     result.value = JSON.stringify(payload, null, 2);
-    if (response.ok) { job.value = { id: payload.jobId, planHash: payload.planHash, imageKind: Boolean(submittedImageKind), imageExecution: payload.imageExecution }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
+    if (response.ok) { jobPoll.invalidate(); job.value = { id: payload.jobId, planHash: payload.planHash, imageKind: Boolean(submittedImageKind), imageExecution: payload.imageExecution }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
     status.value = response.ok ? 'awaiting approval' : 'error';
   } catch (error) { result.value = String(error); status.value = 'error'; }
 }
@@ -608,7 +597,9 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
     try {
       const outputs = JSON.parse(outputJson);
       if (!Array.isArray(outputs) || !outputs.length) throw new Error('Нужен непустой массив выходов.');
-      manifest = { ...manifest, externalRunId:externalRunId.trim(), outputs };
+      // Проверка непустоты выше использует trim, но в manifest уходит исходная
+      // строка без trim: сервер сверяет сохранённый backend ID побайтово.
+      manifest = { ...manifest, externalRunId, outputs };
     } catch (error) {
       status.value = error instanceof Error ? error.message : 'Некорректный JSON выходов.';
       return;
@@ -702,27 +693,46 @@ onMounted(loadWorkflowProfiles);
 onMounted(loadJobs);
 onMounted(loadGlobalAssets);
 let refreshTimer: number | undefined;
+const jobPoll = new JobPollController({
+  fetchJob: (jobId, signal) => apiFetch(`/v1/jobs/${encodeURIComponent(jobId)}`, { signal }),
+  setTimer: (callback, intervalMs) => window.setInterval(callback, intervalMs),
+  clearTimer: (timer) => window.clearInterval(timer as number),
+  onEvent: (event) => {
+    if (event.type === 'state' && event.snapshot) {
+      status.value = jobStateLabel(event.snapshot.state);
+      result.value = JSON.stringify(event.snapshot.payload, null, 2);
+    } else if (event.type === 'stopped') {
+      // Опрос завершён (терминальное состояние или остановка): статус уже обновлён.
+    }
+  },
+});
 onMounted(() => { refreshTimer = window.setInterval(() => { void loadJobs(); void loadRuntime(); if (selectedJobId.value) { const item = jobs.value.find((job) => job.id === selectedJobId.value); if (item) void viewJobDetail(item); } }, 5000); });
-onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer); if (previewUrl.value) URL.revokeObjectURL(previewUrl.value); });
+onUnmounted(() => { jobPoll.stop(); if (refreshTimer) window.clearInterval(refreshTimer); if (previewUrl.value) URL.revokeObjectURL(previewUrl.value); });
+
+let componentUnmounted = false;
+onUnmounted(() => { componentUnmounted = true; });
+let approvingJobId: string | null = null;
 
 async function approveJob() {
-  if (!job.value) return;
-  const response = await fetch(`/v1/jobs/${job.value.id}/approve`, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ planHash: job.value.planHash, actor: 'local-ui', retryBudget: retryBudget.value }) });
-  result.value = JSON.stringify(await response.json(), null, 2);
-  status.value = response.ok ? 'queued' : 'error';
-  if (response.ok) watchJob();
+  if (!job.value || componentUnmounted) return;
+  const approvedJobId = job.value.id;
+  if (approvingJobId === approvedJobId) return;
+  approvingJobId = approvedJobId;
+  try {
+    const response = await fetch(`/v1/jobs/${encodeURIComponent(approvedJobId)}/approve`, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ planHash: job.value.planHash, actor: 'local-ui', retryBudget: retryBudget.value }) });
+    const payload = await response.json();
+    if (componentUnmounted || job.value?.id !== approvedJobId) return;
+    result.value = JSON.stringify(payload, null, 2);
+    status.value = response.ok ? 'queued' : 'error';
+    if (response.ok) watchJob();
+  } finally {
+    if (approvingJobId === approvedJobId) approvingJobId = null;
+  }
 }
 
 async function watchJob() {
-  if (!job.value) return;
-  const timer = window.setInterval(async () => {
-    const response = await fetch(`/v1/jobs/${job.value!.id}`);
-    if (!response.ok) return;
-    const payload = await response.json();
-    status.value = payload.state;
-    result.value = JSON.stringify(payload, null, 2);
-    if (payload.state === 'succeeded' || payload.state === 'failed' || payload.state === 'cancelled') window.clearInterval(timer);
-  }, 1500);
+  if (!job.value || componentUnmounted) return;
+  jobPoll.start(job.value.id);
 }
 </script>
 
@@ -812,7 +822,7 @@ async function watchJob() {
           <div class="uk-margin-small-top"><button class="uk-button uk-button-text uk-margin-small-right" @click="viewJobDetail(item)">Подробнее</button><button v-if="['succeeded','failed'].includes(item.state)" class="uk-button uk-button-text uk-margin-small-right" @click="viewJobResult(item)">Результат</button><button v-if="item.state === 'awaiting_approval'" class="uk-button uk-button-text uk-margin-small-right" @click="approveQueueJob(item)">Утвердить</button><button v-if="item.state === 'failed'" class="uk-button uk-button-text uk-margin-small-right" @click="retryQueueJob(item)">Повторить</button><button v-if="['queued','leased','running','cancel_requested'].includes(item.state)" class="uk-button uk-button-text uk-text-danger" @click="cancelQueueJob(item)">Отменить</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-margin-small-right" @click="reconcileQueueJob(item, 'success')">Подтвердить успех с выходами</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-text-danger" @click="reconcileQueueJob(item, 'failed')">Зафиксировать ошибку</button></div>
         </article>
         <p v-if="!visibleJobs.length" class="uk-text-muted">Нет задач в этом состоянии.</p>
-        <section v-if="selectedJobAttempts.length" class="queue-history uk-margin-top" aria-label="История попыток"><h3 class="uk-margin-small-bottom">История попыток</h3><div v-for="attempt in selectedJobAttempts" :key="attempt.id" class="history-row"><div><strong>{{ jobStateLabel(attempt.state) }}</strong><span class="uk-text-small uk-text-muted"> · {{ attempt.node_id || 'исполнитель не назначен' }}</span></div><div class="uk-text-small uk-text-muted">{{ attempt.created_at ? new Date(attempt.created_at).toLocaleString('ru-RU') : '' }}<span v-if="attempt.error_detail" class="uk-text-danger"> · {{ attempt.error_detail.slice(0, 90) }}</span></div></div></section>
+        <section v-if="selectedJobAttempts.length" class="queue-history uk-margin-top" aria-label="История попыток"><h3 class="uk-margin-small-bottom">История попыток</h3><div v-for="attempt in selectedJobAttempts" :key="attempt.id" class="history-row"><div><strong>{{ jobStateLabel(attempt.state) }}</strong><span class="uk-text-small uk-text-muted"> · {{ attempt.node_id || 'исполнитель не назначен' }}</span></div><div class="uk-text-small uk-text-muted">{{ attempt.created_at ? new Date(attempt.created_at).toLocaleString('ru-RU') : '' }}</div><div v-if="typeof attempt.external_run_id === 'string' && attempt.external_run_id" class="history-run-id uk-text-small"><span class="uk-text-muted">external_run_id: </span><code>{{ attempt.external_run_id }}</code></div><div v-if="attempt.error_detail" class="uk-text-danger uk-text-small history-error-detail">{{ attempt.error_detail }}</div></div></section>
       </div>
     </div>
     <aside v-if="projects.length" class="studio-library" aria-label="Навигатор проекта">
@@ -955,7 +965,7 @@ body { margin:0; background:var(--bg); color:var(--text); font-family:Inter, ui-
 .stage-preview{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.62;filter:saturate(.8)}.shot-stage.has-reference .stage-grid{z-index:1}.shot-stage.has-reference .stage-content,.shot-stage.has-reference .stage-meta{z-index:2}.shot-stage.has-reference:after{position:absolute;inset:0;background:linear-gradient(90deg,rgba(12,16,22,.9),rgba(12,16,22,.2) 72%);content:''}
 .take-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0 8px;color:var(--muted);font-size:11px}.take-toolbar p{margin:0;line-height:1.35}.take-toolbar>div{display:flex;align-items:center;gap:6px;white-space:nowrap}.take-nav{width:25px;height:25px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--text);cursor:pointer}.take-nav:disabled{opacity:.35;cursor:not-allowed}.take-row{border:1px solid transparent;border-radius:8px;padding:8px 6px}.take-row.is-previewed{border-color:#426b96;background:#202f40}.take-row.is-final{box-shadow:inset 2px 0 var(--success)}.take-name{display:flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;color:var(--text);cursor:pointer;text-align:left;font-size:11px}.take-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.take-number{color:var(--muted);font-variant-numeric:tabular-nums}
 .shot-row-wrap{display:flex;align-items:center;border:1px solid transparent;border-radius:8px;margin:2px 0}.shot-row-wrap.is-active{background:#263c58;border-color:#34587e;box-shadow:inset 2px 0 var(--accent)}.shot-row-wrap:hover{background:#1d222a}.shot-row-wrap .shot-row{flex:1;margin:0;border:0}.shot-row-wrap.is-active .shot-row{background:transparent}.shot-tools{display:flex;gap:1px;padding-right:5px;opacity:0}.shot-row-wrap:hover .shot-tools,.shot-row-wrap.is-active .shot-tools{opacity:.8}.shot-tools button{border:0;background:transparent;color:var(--muted);padding:3px;cursor:pointer;font-size:11px}.shot-tools button:disabled{opacity:.25;cursor:not-allowed}
-.queue-history{border-top:1px solid var(--line);padding-top:14px}.history-row{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.35}.history-row:last-child{border-bottom:0}
+.queue-history{border-top:1px solid var(--line);padding-top:14px}.history-row{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.35;min-width:0}.history-row:last-child{border-bottom:0}.history-run-id{margin-top:4px;min-width:0;overflow-wrap:anywhere;word-break:break-word}.history-run-id code{user-select:all;-webkit-user-select:all;white-space:break-spaces;overflow-wrap:anywhere}.history-error-detail{margin-top:4px;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .routing-audit{border:1px solid #2a3340;border-radius:8px;padding:8px 10px;background:#161b22}.routing-node-row{padding:4px 0;border-bottom:1px solid #1e2530}.routing-node-row:last-child{border-bottom:0}
 .timeline-strip{margin:14px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#171c22}.timeline-header{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:10px;letter-spacing:.12em}.timeline-header small{letter-spacing:0;font-size:11px}.timeline-track{display:flex;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px}.timeline-shot{display:grid;gap:3px;min-width:130px;padding:9px 10px;border:1px solid var(--line);border-radius:7px;background:#20262e;color:var(--text);text-align:left;cursor:pointer}.timeline-shot:hover,.timeline-shot.is-active{border-color:var(--accent);background:#263c58}.timeline-shot span,.timeline-shot small{color:var(--muted);font-size:10px}.timeline-shot strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .timeline-shot em{display:block;color:var(--muted);font-style:normal;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

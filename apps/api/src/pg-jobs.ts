@@ -216,7 +216,10 @@ export class PgJobRepository {
         ? resolveImageExecution(workbenchKind, workflowProfile.graph, body) : undefined;
       const plan = { ...(imageExecution ? { imageExecution } : {}), project: body.project, scene: body.scene, shot: body.shot, catalog: { projectId, sceneId, shotId }, prompt: compiledPrompt, promptCompleteness, ...(promptInspection ? { promptInspection } : {}), width: body.width, height: body.height, length: planLength, seed: body.seed, ...(plannerReceipt ? { plannerDecision: plannerReceipt } : {}), directorFields: { ...promptFields, references }, ...(eventPlan ? { eventPlan, eventCausalityReview:reviewH3EventCausality(eventPlan) } : {}), references, workflowProfile };
       const planHash = createHash('sha256').update(canonicalJson(imageExecution ? JSON.parse(JSON.stringify(plan)) : plan)).digest('hex');
-      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, imageExecution ? { imageExecutionVersion: imageExecution.version, planIntegrityVersion: 1 } : {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
+      const adapterId = body.adapterId ?? 'llama.cpp';
+      // New comfyui jobs always require receipt persistence; the client cannot weaken it.
+      const requiredCapabilities = { ...(imageExecution ? { imageExecutionVersion: imageExecution.version, planIntegrityVersion: 1 } : {}), ...(adapterId === 'comfyui' ? { receiptPersistenceVersion: 1 } : {}) };
+      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, requiredCapabilities, adapterId, plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
       const result = { jobId: inserted.rows[0].id, state: inserted.rows[0].state, planHash, replayed: false, ...(imageExecution ? { imageExecution } : {}) };
       await c.query('COMMIT');
       return { ...result, projectId, sceneId, shotId };
@@ -225,6 +228,8 @@ export class PgJobRepository {
 
   async create(body: { shotId: string; planHash: string; requestHash: string; idempotencyKey: string; requiredCapabilities?: Record<string, unknown>; adapterId?: string; plan?: Record<string, unknown> }) {
     const required = { ...body.requiredCapabilities };
+    // New comfyui jobs always require receipt persistence; override any client weakening attempt.
+    if (body.adapterId === 'comfyui') required.receiptPersistenceVersion = 1;
     if (body.adapterId === 'comfyui' && body.plan?.imageExecution !== undefined) required.imageExecutionVersion = 1;
     const inserted = await this.pool.query(`insert into jobs
       (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json)

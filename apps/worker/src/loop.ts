@@ -1,5 +1,5 @@
 export interface WorkerConfig { apiBaseUrl: string; nodeId: string; pollMs?: number; apiToken?: string; currentComfyProbeId?: () => string | undefined; }
-export type ClaimedJob = { jobId: string; attemptId: string; fencingToken: number; planHash: string; approvedPlanHash?: string; adapterId?: string; plan?: Record<string, unknown>; requiredCapabilities?: Record<string, unknown> };
+export type ClaimedJob = { jobId: string; attemptId: string; fencingToken: number; planHash: string; approvedPlanHash?: string; adapterId?: string; plan?: Record<string, unknown>; requiredCapabilities?: Record<string, unknown>; receiptPersistenceVersion?: number };
 export type Executor = (job: ClaimedJob) => Promise<void>;
 
 export class WorkerAttemptExecutionError extends Error {

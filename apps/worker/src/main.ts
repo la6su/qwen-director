@@ -63,6 +63,9 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
     commit: async (attempt: typeof ctx, output: unknown) => hooks.commit(attempt, output),
     fail: async (attempt: typeof ctx, error: unknown) => { stopLeaseHeartbeat(); return hooks.fail(attempt, error); },
     ...(hooks.unknown ? { unknown: async (attempt: typeof ctx, error: unknown, receipt?: { externalRunId: string }) => { stopLeaseHeartbeat(); return hooks.unknown!(attempt, error, receipt); } } : {}),
+    // saveReceipt is always available via HttpExecutionHooks; pass it through so
+    // execute() can persist the backend-issued run ID before polling when opted in.
+    saveReceipt: async (attempt: typeof ctx, receipt: { externalRunId: string }) => hooks.saveReceipt(attempt, receipt),
   };
   leaseHeartbeat = setInterval(() => {
     void pulseLease().catch((error) => console.error(`[worker] lease heartbeat failed for job ${job.jobId}, attempt ${job.attemptId}: ${error instanceof Error ? error.message : String(error)}`));
@@ -71,6 +74,13 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
     await pulseLease();
     if (job.adapterId === 'llama.cpp') { executionStarted = true; await execute(ctx, new LlamaCompletionExecutor(process.env.QWEN_LLAMA_URL ?? 'http://127.0.0.1:8081'), executionHooks); }
     else if (job.adapterId === 'comfyui') {
+      // Pre-submit guard: when the job requires receipt persistence, verify the claim
+      // carries the capability marker before any external submit or staging. If absent
+      // or a different value, fail explicitly without contacting ComfyUI.
+      const requiresReceiptPersistence = (job.requiredCapabilities as Record<string, unknown> | undefined)?.receiptPersistenceVersion === 1;
+      if (requiresReceiptPersistence && job.receiptPersistenceVersion !== 1) {
+        throw new Error('RECEIPT_PERSISTENCE_REQUIRED_BUT_UNAVAILABLE');
+      }
       if (job.requiredCapabilities?.planIntegrityVersion === 1 && (!job.plan || job.approvedPlanHash !== job.planHash || digestWorkflow(job.plan) !== job.planHash)) throw new Error('IMAGE_EXECUTION_PLAN_HASH_MISMATCH');
       const profile = job.plan?.workflowProfile as any;
       if (!profile?.graph) throw new Error('MISSING_H3_WORKFLOW_PROFILE');
@@ -153,14 +163,14 @@ const worker = new WorkerLoop({ apiBaseUrl, nodeId, pollMs, apiToken, currentCom
           if (imageExecution === undefined && workbenchKind === 'image-generate' && node?.class_type === 'KSampler' && typeof job.plan?.seed === 'number') node.inputs = { ...node.inputs, seed: job.plan.seed };
         }
         executionStarted = true;
-        await execute(ctx, new ComfyWorkbenchExecutor(comfyUrl, graph, workbenchKind, profile.boundary?.outputBindings), executionHooks);
+        await execute(ctx, new ComfyWorkbenchExecutor(comfyUrl, graph, workbenchKind, profile.boundary?.outputBindings), executionHooks, undefined, requiresReceiptPersistence ? { requireReceiptPersistence: true } : undefined);
         return;
       }
       const imageUploads = uploaded.filter((item) => item.type === 'image');
       if (profile.boundary?.mode === 'fl2va-i2v') imageUploads.sort((a, b) => (a.role === 'first-frame' ? 0 : a.role === 'last-frame' ? 1 : 2) - (b.role === 'first-frame' ? 0 : b.role === 'last-frame' ? 1 : 2));
       const graph = injectH3Inputs(profile, { prompt: String(job.plan?.prompt ?? ''), width: Number(job.plan?.width ?? 1280), height: Number(job.plan?.height ?? 720), length: Number(job.plan?.length ?? 56), seed: typeof job.plan?.seed === 'number' ? job.plan.seed : undefined, filenamePrefix: `qwendirector/${job.jobId}`, images: imageUploads.map((item) => item.file), audios: uploaded.filter((item) => item.type === 'audio').map((item) => item.file), videos: uploaded.filter((item) => item.type === 'video').map((item) => item.file) });
       executionStarted = true;
-      await execute(ctx, refmod ? new ComfyH3RefModExecutor(comfyUrl, graph, profile.boundary.imageNodeIds ?? []) : new ComfyPromptExecutor(comfyUrl, graph), executionHooks);
+      await execute(ctx, refmod ? new ComfyH3RefModExecutor(comfyUrl, graph, profile.boundary.imageNodeIds ?? []) : new ComfyPromptExecutor(comfyUrl, graph), executionHooks, undefined, requiresReceiptPersistence ? { requireReceiptPersistence: true } : undefined);
     }
     else throw new Error(`UNSUPPORTED_ADAPTER:${job.adapterId ?? 'missing'}`);
   } catch (error) {
@@ -196,7 +206,7 @@ async function publishInventory(): Promise<void> {
     if (!inventory) currentComfyProbeId = undefined;
     const classes = inventory?.classes ?? [];
     const capabilities = {
-      bootId, imageExecutionVersion: 1, planIntegrityVersion: 1, modalities: ['text', 'image', 'video', 'audio'], adapters: ['llama.cpp', 'comfyui'],
+      bootId, imageExecutionVersion: 1, planIntegrityVersion: 1, receiptPersistenceVersion: 1, modalities: ['text', 'image', 'video', 'audio'], adapters: ['llama.cpp', 'comfyui'],
       h3: h3FamilyHintFromClasses(classes), optimizationNodes: optimizationNodes.filter(name => classes.includes(name)),
       comfyInventory: inventory,
     };
