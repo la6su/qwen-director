@@ -54,10 +54,11 @@ app.addHook('preHandler', async (request, reply) => {
 });
 app.addHook('preHandler', async (request, reply) => {
   if (!('jobs' in attempts) || request.method !== 'POST') return;
-  const match = request.url.match(/^\/v1\/jobs\/([^/]+)\/(approve|cancel)$/);
+  const path = request.url.split('?')[0];
+  const match = path.match(/^\/v1\/jobs\/([^/]+)\/(approve|cancel)$/);
   const body = request.body as { shotId: string; planHash: string; idempotencyKey: string; requestHash: string; requiredCapabilities?: Record<string, unknown>; adapterId?: string; plan?: Record<string, unknown>; actor: string; retryBudget?: number } | undefined;
   try {
-    if (request.url === '/v1/jobs') {
+    if (path === '/v1/jobs') {
       if (!body || ![body.shotId,body.planHash,body.idempotencyKey,body.requestHash].every(v => typeof v === 'string' && v.length > 0)) return reply.code(400).send({code:'INVALID_INPUT'});
       const result = await attempts.jobs.create(body);
       return reply.code(result.replayed ? 200 : 201).send(result);
@@ -422,7 +423,7 @@ app.post<{ Body: { prompt:string; camera?:string; action?:string; composition?:s
     }
     return result;
   }
-  catch (error) { const code=(error as Error).message; const unavailable=code==='PLANNER_LOCAL_MODEL_UNAVAILABLE'||code.startsWith('PLANNER_MODEL_LIST_'); return reply.code(code==='PLANNER_INPUT_INVALID' ? 400 : unavailable ? 503 : 502).send({code: /^PLANNER_[A-Z0-9_]+$/.test(code) ? code : 'PLANNER_LOCAL_MODEL_FAILED'}); }
+  catch (error) { const message=(error as Error).message; const code=message.split(':')[0]; const detail=message.includes(':') ? message.slice(message.indexOf(':') + 1) : undefined; const unavailable=code==='PLANNER_LOCAL_MODEL_UNAVAILABLE'||code.startsWith('PLANNER_MODEL_LIST_'); const invalidConfig=code==='PLANNER_INPUT_INVALID'||message.endsWith('_CONFIG_INVALID'); return reply.code(invalidConfig ? 400 : unavailable ? 503 : 502).send({code: /^PLANNER_[A-Z0-9_]+$/.test(code) ? code : 'PLANNER_LOCAL_MODEL_FAILED', ...(detail ? { detail } : {})}); }
 });
 app.post<{ Body: { kind: WorkbenchKind; inputs: Record<string, unknown>; workflowDigest: string } }>('/v1/workbenches/plan', async (request, reply) => {
   try {
@@ -432,22 +433,22 @@ app.post<{ Body: { kind: WorkbenchKind; inputs: Record<string, unknown>; workflo
   } catch (error) { return reply.code(400).send({ code: (error as Error).message }); }
 });
 app.get('/v1/workbenches/catalog', async () => ({ workbenches: WORKBENCH_CONTRACTS.map((contract) => ({ ...contract, workflow: WORKBENCH_WORKFLOW_SPECS[contract.kind] })) }));
-app.post<{ Body: { kind: WorkbenchKind; graph: Record<string, any>; expectedDigest?: string; outputBindings?: Record<string,string>; imageNodeIds?: string[] } }>('/v1/workbenches/validate', async (request, reply) => {
+app.post<{ Body: { kind: WorkbenchKind; graph: Record<string, any>; expectedDigest?: string; outputBindings?: Record<string,string>; imageNodeIds?: string[]; videoNodeIds?: string[] } }>('/v1/workbenches/validate', async (request, reply) => {
   try {
     const body = request.body;
     if (!body?.kind || !body.graph) return reply.code(400).send({ code: 'WORKBENCH_GRAPH_REQUIRED' });
     const graph = prepareWorkbenchGraph(body.kind, body.graph);
-    const validation = validateWorkbenchGraph(body.kind, graph, body.expectedDigest, body.outputBindings, body.imageNodeIds);
+    const validation = validateWorkbenchGraph(body.kind, graph, body.expectedDigest, body.outputBindings, body.imageNodeIds, body.videoNodeIds);
     return { kind: body.kind, graph, ...validation, accepted: true };
   } catch (error) { return reply.code(400).send({ code: (error as Error).message }); }
 });
-app.post<{ Body: { id: string; name: string; kind: WorkbenchKind; graph: Record<string, any>; expectedDigest?: string; outputBindings?: Record<string,string>; imageNodeIds?: string[] } }>('/v1/workbenches/profiles', async (request, reply) => {
+app.post<{ Body: { id: string; name: string; kind: WorkbenchKind; graph: Record<string, any>; expectedDigest?: string; outputBindings?: Record<string,string>; imageNodeIds?: string[]; videoNodeIds?: string[] } }>('/v1/workbenches/profiles', async (request, reply) => {
   if (!('saveWorkbenchProfile' in attempts)) return reply.code(501).send({ code: 'WORKBENCH_PROFILE_STORAGE_UNAVAILABLE' });
   try {
     const body = request.body; if (!body?.id || !body.name || !body.kind || !body.graph) return reply.code(400).send({ code: 'WORKBENCH_PROFILE_REQUIRED' });
     const graph = prepareWorkbenchGraph(body.kind, body.graph);
-    const validation = validateWorkbenchGraph(body.kind, graph, body.expectedDigest, body.outputBindings, body.imageNodeIds);
-    const referenceBindings = { workbenchKind: body.kind, ...(validation.imageNodeIds.length ? { imageNodeIds: validation.imageNodeIds } : {}) };
+    const validation = validateWorkbenchGraph(body.kind, graph, body.expectedDigest, body.outputBindings, body.imageNodeIds, body.videoNodeIds);
+    const referenceBindings = { workbenchKind: body.kind, ...(validation.imageNodeIds.length ? { imageNodeIds: validation.imageNodeIds } : {}), ...(validation.videoNodeIds.length ? { videoNodeIds: validation.videoNodeIds } : {}) };
     return reply.code(201).send(await (attempts as any).saveWorkbenchProfile({ id: body.id, name: body.name, kind: body.kind, graph, graphHash: validation.digest, boundary: { classes: validation.classes, outputBindings: validation.outputBindings }, referenceBindings }));
   } catch (error) { return reply.code(400).send({ code: (error as Error).message }); }
 });
@@ -459,7 +460,7 @@ app.post<{ Params: { id: string } }>('/v1/workbenches/profiles/:id/test', async 
     // Test the same normalized graph that job creation and the worker execute.
     // Legacy image-edit profiles may still store the empty-latent switch branch.
     const graph = prepareWorkbenchGraph(kind, profile.graph);
-    const validation = validateWorkbenchGraph(kind, graph, undefined, profile.boundary?.outputBindings, profile.reference_bindings?.imageNodeIds);
+    const validation = validateWorkbenchGraph(kind, graph, undefined, profile.boundary?.outputBindings, profile.reference_bindings?.imageNodeIds, profile.reference_bindings?.videoNodeIds);
     const response = await fetch(`${process.env.COMFYUI_URL ?? 'http://127.0.0.1:8188'}/object_info`);
     if (!response.ok) throw new Error(`COMFY_SCHEMA_${response.status}`);
     const info = await response.json() as Record<string, unknown>;
@@ -473,7 +474,7 @@ app.post<{ Params: { id: string } }>('/v1/workbenches/profiles/:id/activate', as
   try {
     const kind = profile.reference_bindings?.workbenchKind as WorkbenchKind | undefined; if (!kind) throw new Error('WORKBENCH_KIND_MISSING');
     const graph = prepareWorkbenchGraph(kind, profile.graph);
-    validateWorkbenchGraph(kind, graph, undefined, profile.boundary?.outputBindings, profile.reference_bindings?.imageNodeIds);
+    validateWorkbenchGraph(kind, graph, undefined, profile.boundary?.outputBindings, profile.reference_bindings?.imageNodeIds, profile.reference_bindings?.videoNodeIds);
     const response = await fetch(`${process.env.COMFYUI_URL ?? 'http://127.0.0.1:8188'}/object_info`);
     if (!response.ok) throw new Error(`COMFY_SCHEMA_${response.status}`);
     validateWorkbenchRuntimeSchema(graph, await response.json() as Record<string, unknown>);
