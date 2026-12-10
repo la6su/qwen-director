@@ -7,6 +7,7 @@ import { parseMiniMaxDirectorTimeline, minimaxDirectorMediaKey } from '@qwendire
 import { buildMiniMaxDirectorDesignProposal } from '@qwendirector/workflow-adapters/minimax-director-plan';
 import { normalizeMontageShotMetadata, type MontageShotMetadata } from '@qwendirector/contracts/planner';
 import { normalizeH3EventPlan } from '@qwendirector/contracts/h3-event-plan';
+import { withCheckedGate } from './gate-security-transaction.js';
 
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -40,10 +41,23 @@ function selectableOutputExists(jobId: string, assetId: string) {
 }
 
 export class PgAttemptRepository {
+  // Operator-only pool for the admin gate surface (claim/intake gates, drain
+  // snapshot). When absent, those methods fail closed BEFORE any query with
+  // GATE_OPERATOR_UNCONFIGURED — there is no fallback to the runtime pool.
+  // All gate methods now use withCheckedGate for full attestation and refuse
+  // unsafe configurations. Other methods stay on the runtime pool unchanged.
+  private readonly operatorPool?: Pool;
   async ready() { await this.pool.query('select 1'); return true; }
-  async close() { await this.pool.end(); }
+  async close() {
+    await this.pool.end();
+    if (this.operatorPool && this.operatorPool !== this.pool) await this.operatorPool.end();
+  }
   get jobs() { return new PgJobRepository(this.pool); }
-  constructor(private readonly pool: Pool) {}
+  constructor(private readonly pool: Pool, operatorPool?: Pool) { this.operatorPool = operatorPool; }
+
+  // All gate methods now use withCheckedGate for full attestation. The old
+  // requireOperatorPool barrier is removed because all operator-only methods
+  // have been migrated to the checked transaction wrapper. No env/flag bypass.
 
   async claimNext(nodeId = process.env.QWEN_NODE_ID ?? 'local', comfyProbeId?: string) {
     return this.claim(undefined, nodeId, 60, comfyProbeId);
@@ -580,7 +594,7 @@ export class PgAttemptRepository {
         j.plan_json #>> '{workflowProfile,boundary,workbenchKind}' as workbench,
         j.plan_json -> 'references' as refs
         from attempts a join jobs j on j.id=a.job_id
-        where a.id=$1 and a.fencing_token=$2 for update of a`, [attemptId, fencingToken])).rows[0];
+        where a.id=$1 and a.fencing_token=$2 and a.lease_expires_at > clock_timestamp() for update of a`, [attemptId, fencingToken])).rows[0];
       if (!attempt || !['leased','running'].includes(attempt.state)) throw new Error('FENCING_REJECTED_OR_INVALID_STATE');
       const isLayout = attempt.workbench === 'layout' && blob.mimeType.startsWith('image/');
       const provenance = { attemptId, fencingToken, logicalName, ...(isLayout ? {
@@ -657,11 +671,16 @@ export class PgAttemptRepository {
   // write path: a short transaction, idempotent by requestId (event id = requestId),
   // serialized by SELECT ... FOR UPDATE on the singleton row. actor is stored as the
   // original label (not an identity credential); validation runs before any query so
-  // invalid input never opens a transaction or changes gate/events.
+  // invalid input never opens a transaction or changes gate/events. All statements run
+  // through the dedicated operator pool — never the runtime pool; without it both
+  // methods fail closed with GATE_OPERATOR_UNCONFIGURED before any query.
   async getClaimGate(): Promise<{ paused: boolean }> {
-    const result = await this.pool.query('select paused from public.director_claim_gate where id=1');
-    if (!result.rowCount) throw new Error('CLAIM_GATE_MISSING');
-    return { paused: Boolean(result.rows[0].paused) };
+    if (!this.operatorPool) throw new Error('GATE_OPERATOR_UNCONFIGURED');
+    return withCheckedGate(this.pool, this.operatorPool, async (client) => {
+      const result = await client.query('select paused from public.director_claim_gate where id=1');
+      if (!result.rowCount) throw new Error('CLAIM_GATE_MISSING');
+      return { paused: Boolean(result.rows[0].paused) };
+    });
   }
 
   async setClaimGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
@@ -675,13 +694,14 @@ export class PgAttemptRepository {
     if (typeof paused !== 'boolean') throw new Error('INVALID_CLAIM_GATE_REQUEST');
     if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_CLAIM_GATE_REQUEST');
     if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_CLAIM_GATE_REQUEST');
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    if (!this.operatorPool) throw new Error('GATE_OPERATOR_UNCONFIGURED');
+
+    return withCheckedGate(this.pool, this.operatorPool, async (client) => {
       // Serialize concurrent toggles on the singleton row; a missing gate row is a
       // system fault -> CLAIM_GATE_MISSING, nothing changes.
       const gate = await client.query('select paused from public.director_claim_gate where id=1 for update');
       if (!gate.rowCount) throw new Error('CLAIM_GATE_MISSING');
+
       // Idempotency by event id: a repeat of the very same requestId with identical
       // content updates/inserts nothing and returns the CURRENT gate state (which may
       // have changed after the original call) + replayed:true. A different paused or
@@ -690,16 +710,18 @@ export class PgAttemptRepository {
       if (event.rowCount) {
         const prior = event.rows[0];
         if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
-        await client.query('COMMIT');
+        // Early replay: return current gate state, outer wrapper will COMMIT
         return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
       }
+
       // Gate UPDATE and event INSERT commit together in this one short transaction;
       // any error rolls both back. No jobs/node/attempt rows are touched.
       await client.query('update public.director_claim_gate set paused=$1 where id=1', [paused]);
       await client.query('insert into public.director_claim_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
-      await client.query('COMMIT');
+
+      // Normal path: return new state, outer wrapper will COMMIT
       return { paused, replayed: false, requestId };
-    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+    });
   }
 
   // Intake-gate control (migration 029): singleton public.director_intake_gate(id=1)
@@ -710,10 +732,15 @@ export class PgAttemptRepository {
   // (event id = requestId), serialized by SELECT ... FOR UPDATE on the singleton row.
   // actor is stored as the original label (not an identity credential); validation runs
   // before any query so invalid input never opens a transaction or changes gate/events.
+  // All statements run through the dedicated operator pool — never the runtime pool;
+  // without it both methods fail closed with GATE_OPERATOR_UNCONFIGURED before any query.
   async getIntakeGate(): Promise<{ paused: boolean }> {
-    const result = await this.pool.query('select paused from public.director_intake_gate where id=1');
-    if (!result.rowCount) throw new Error('INTAKE_GATE_MISSING');
-    return { paused: Boolean(result.rows[0].paused) };
+    if (!this.operatorPool) throw new Error('GATE_OPERATOR_UNCONFIGURED');
+    return withCheckedGate(this.pool, this.operatorPool, async (client) => {
+      const result = await client.query('select paused from public.director_intake_gate where id=1');
+      if (!result.rowCount) throw new Error('INTAKE_GATE_MISSING');
+      return { paused: Boolean(result.rows[0].paused) };
+    });
   }
 
   async setIntakeGate(input: { paused: boolean; actor: string; requestId: string }): Promise<{ paused: boolean; replayed: boolean; requestId: string }> {
@@ -727,14 +754,15 @@ export class PgAttemptRepository {
     if (typeof paused !== 'boolean') throw new Error('INVALID_INTAKE_GATE_REQUEST');
     if (typeof actor !== 'string' || !actor.trim() || actor.length > 128) throw new Error('INVALID_INTAKE_GATE_REQUEST');
     if (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId)) throw new Error('INVALID_INTAKE_GATE_REQUEST');
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
+    if (!this.operatorPool) throw new Error('GATE_OPERATOR_UNCONFIGURED');
+
+    return withCheckedGate(this.pool, this.operatorPool, async (client) => {
       // Serialize concurrent toggles on the singleton row; a missing gate row is a
       // system fault -> INTAKE_GATE_MISSING, nothing changes. Only the intake gate
       // row is locked — no jobs/approvals rows are touched or blocked.
       const gate = await client.query('select paused from public.director_intake_gate where id=1 for update');
       if (!gate.rowCount) throw new Error('INTAKE_GATE_MISSING');
+
       // Idempotency by event id: a repeat of the very same requestId with identical
       // content updates/inserts nothing and returns the CURRENT gate state (which may
       // have changed after the original call) + replayed:true. A different paused or
@@ -743,16 +771,18 @@ export class PgAttemptRepository {
       if (event.rowCount) {
         const prior = event.rows[0];
         if (prior.paused !== paused || prior.actor !== actor) throw new Error('IDEMPOTENCY_CONFLICT');
-        await client.query('COMMIT');
+        // Early replay: return current gate state, outer wrapper will COMMIT
         return { paused: Boolean(gate.rows[0].paused), replayed: true, requestId };
       }
+
       // Gate UPDATE and event INSERT commit together in this one short transaction;
       // any error rolls both back. No jobs/approvals rows are touched.
       await client.query('update public.director_intake_gate set paused=$1 where id=1', [paused]);
       await client.query('insert into public.director_intake_gate_events(id,paused,actor) values($1,$2,$3)', [requestId, paused, actor]);
-      await client.query('COMMIT');
+
+      // Normal path: return new state, outer wrapper will COMMIT
       return { paused, replayed: false, requestId };
-    } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; } finally { client.release(); }
+    });
   }
 
   // Read-only database snapshot for drain observation: ONE SELECT in a single
@@ -762,7 +792,9 @@ export class PgAttemptRepository {
   // ready/safeToStop verdict. A missing gate row yields null paused (never a
   // fabricated false); counts cover every existing state of public.jobs and
   // public.attempts independently — attempts are never filtered by job state;
-  // coalesce(...,'{}'::jsonb) keeps empty tables as {} instead of null.
+  // coalesce(...,'{}'::jsonb) keeps empty tables as {} instead of null. Runs
+  // through the dedicated operator pool — never the runtime pool; without it
+  // the method fails closed with GATE_OPERATOR_UNCONFIGURED before any query.
   async getDrainSnapshot(): Promise<{
     capturedAt: string;
     claimPaused: boolean | null;
@@ -773,28 +805,33 @@ export class PgAttemptRepository {
     unknownWithoutExternalId: number;
     scope: 'database_snapshot_only';
   }> {
-    const result = await this.pool.query(`
-      select statement_timestamp() as captured_at,
-        (select paused from public.director_claim_gate where id=1) as claim_paused,
-        (select paused from public.director_intake_gate where id=1) as intake_paused,
-        coalesce((select jsonb_object_agg(state::text, n)
-          from (select state, count(*) as n from public.jobs group by state) g), '{}'::jsonb) as job_states,
-        coalesce((select jsonb_object_agg(state::text, n)
-          from (select state, count(*) as n from public.attempts group by state) g), '{}'::jsonb) as attempt_states,
-        (select count(*) from public.attempts where state='unknown' and external_run_id is not null) as unknown_with_external_id,
-        (select count(*) from public.attempts where state='unknown' and external_run_id is null) as unknown_without_external_id
-    `);
-    const row = result.rows[0];
-    return {
-      capturedAt: row.captured_at.toISOString(),
-      claimPaused: row.claim_paused ?? null,
-      intakePaused: row.intake_paused ?? null,
-      jobStates: row.job_states,
-      attemptStates: row.attempt_states,
-      unknownWithExternalId: Number(row.unknown_with_external_id),
-      unknownWithoutExternalId: Number(row.unknown_without_external_id),
-      scope: 'database_snapshot_only',
-    };
+    if (!this.operatorPool) throw new Error('GATE_OPERATOR_UNCONFIGURED');
+
+    return withCheckedGate(this.pool, this.operatorPool, async (client) => {
+      const result = await client.query(`
+        select statement_timestamp() as captured_at,
+          (select paused from public.director_claim_gate where id=1) as claim_paused,
+          (select paused from public.director_intake_gate where id=1) as intake_paused,
+          coalesce((select jsonb_object_agg(state::text, n)
+            from (select state, count(*) as n from public.jobs group by state) g), '{}'::jsonb) as job_states,
+          coalesce((select jsonb_object_agg(state::text, n)
+            from (select state, count(*) as n from public.attempts group by state) g), '{}'::jsonb) as attempt_states,
+          (select count(*) from public.attempts where state='unknown' and external_run_id is not null) as unknown_with_external_id,
+          (select count(*) from public.attempts where state='unknown' and external_run_id is null) as unknown_without_external_id
+      `);
+
+      const row = result.rows[0];
+      return {
+        capturedAt: row.captured_at.toISOString(),
+        claimPaused: row.claim_paused ?? null,
+        intakePaused: row.intake_paused ?? null,
+        jobStates: row.job_states,
+        attemptStates: row.attempt_states,
+        unknownWithExternalId: Number(row.unknown_with_external_id),
+        unknownWithoutExternalId: Number(row.unknown_without_external_id),
+        scope: 'database_snapshot_only',
+      };
+    });
   }
 
   // Read-only paging over attempts stuck in state='unknown' for manual
