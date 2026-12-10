@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import ImageExecutionSummary from './components/ImageExecutionSummary.vue';
+import ResultCompare from './components/ResultCompare.vue';
 import type { ImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import WorkflowWizard from './components/WorkflowWizard.vue';
 import AssetWorkbench from './components/AssetWorkbench.vue';
@@ -123,6 +124,23 @@ const activeH3Workflow = computed(() => adapterId.value === 'comfyui' && activeW
 const workflowProfileCandidates = ref<Array<{id:string;name:string;graphHash?:string;graph_hash?:string;active:boolean;revision:number;quality_hint?:string;sampling_steps?:number;model_stack?:Array<{role:string;nodeClass:string;name:string}>;reference_bindings?:Record<string,any>}>>([]);
 const profileRevisions = ref<Array<{revision:number;graph_hash:string;created_at:string;boundary?:unknown}>>([]);
 const jobs = ref<Array<{id:string;state:string;project_name:string;scene_title:string;shot_title:string;adapter_id:string;plan_hash:string;attempt_id?:string;attempt_state?:string;lease_expires_at?:string;heartbeat_seq?:number;error_detail?:string;created_at?:string}>>([]);
+const compareIds = ref<string[]>([]);
+const compareImages = ref<Record<string, string>>({});
+function toggleCompare(id: string) { const i = compareIds.value.indexOf(id); if (i >= 0) compareIds.value.splice(i, 1); else { compareIds.value.push(id); if (compareIds.value.length > 2) compareIds.value.shift(); } }
+watch(compareIds, async (ids) => {
+  for (const id of ids) {
+    if (compareImages.value[id]) continue;
+    try {
+      const response = await fetch(`/v1/jobs/${encodeURIComponent(id)}/result`);
+      if (!response.ok) continue;
+      const payload = await response.json();
+      const imageAsset = (payload.assets ?? []).find((a: any) => typeof a?.mimeType === 'string' && a.mimeType.startsWith('image/'));
+      if (imageAsset?.id) compareImages.value = { ...compareImages.value, [id]: `/v1/assets/${imageAsset.id}` };
+    } catch { /* read-only preview; ignore */ }
+  }
+}, { deep: true });
+const compareSides = computed(() => compareIds.value.map((id) => { const item = jobs.value.find((j) => j.id === id) as any; return { label: item ? `${item.project_name} / ${item.shot_title}` : id, snapshot: (item?.image_execution ?? null) as ImageExecution | null, imageUrl: compareImages.value[id] }; }));
+function reuseCompare(side: 'left' | 'right') { const s = compareSides.value[side === 'left' ? 0 : 1]?.snapshot; if (!s || s.version !== 1) return; if (typeof s.seed === 'number') seed.value = s.seed; if (s.canvas.source === 'latent') { if (typeof s.canvas.width === 'number') width.value = s.canvas.width; if (typeof s.canvas.height === 'number') height.value = s.canvas.height; } }
 const jobStateFilter = ref('all');
 const visibleJobs = computed(() => jobStateFilter.value === 'all' ? jobs.value : jobs.value.filter((item) => item.state === jobStateFilter.value));
 
@@ -440,11 +458,15 @@ async function createJob() {
   } catch (error) { result.value = String(error); status.value = 'error'; }
 }
 
+let timelineRequest = 0;
 async function loadTimeline(id = projectId.value) {
+  const request = ++timelineRequest;
   if (!id) { timeline.value=[]; directorTimeline.value=null; return; }
   const response = await fetch(`/v1/projects/${id}/timeline`);
+  if (request !== timelineRequest || id !== projectId.value) return;
   if (response.ok) {
     const payload = await response.json();
+    if (request !== timelineRequest || id !== projectId.value) return;
     timeline.value = payload.scenes ?? [];
     directorTimeline.value = payload.directorTimeline ?? null;
     if (!selectedSceneId.value && timeline.value[0]) {
@@ -471,7 +493,7 @@ async function createShotCatalog() { const sceneId=selectedSceneId.value || time
 async function renameProjectCatalog() { const current=projects.value.find((item)=>item.id===projectId.value); const name=window.prompt('Новое имя проекта',current?.name ?? ''); if(!name?.trim()||!current)return; const response=await fetch(`/v1/projects/${current.id}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({name})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok) await loadProjects(); }
 async function renameSceneCatalog(item:any) { const title=window.prompt('Новое название сцены',item.title); if(!title?.trim())return; const response=await fetch(`/v1/scenes/${item.sceneId}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({title})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok){plannerDecision.value=null;await loadTimeline();} }
 async function renameShotCatalog(item:any) { const title=window.prompt('Новое название шота',item.title); if(!title?.trim())return; const duration=window.prompt('Длительность (секунды)',String(item.durationSeconds ?? 5)); const durationSeconds=duration === null ? undefined : Number(duration); if(duration !== null && (!Number.isFinite(durationSeconds) || durationSeconds <= 0)) { result.value='Invalid shot duration'; return; } const response=await fetch(`/v1/shots/${item.shotId}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({title,durationSeconds})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok){plannerDecision.value=null;await loadTimeline();} }
-async function selectProject() { plannerDecision.value=null;selectedSceneId.value = ''; selectedShotId.value = ''; selectedAssetIds.value = []; referenceRoles.value = {}; shotReferencesEdited.value = false; project.value = projects.value.find((item) => item.id === projectId.value)?.name ?? project.value; await loadTimeline(); }
+async function selectProject() { plannerDecision.value=null;selectedSceneId.value = ''; selectedShotId.value = ''; selectedAssetIds.value = []; referenceRoles.value = {}; shotReferencesEdited.value = false; timeline.value = []; directorTimeline.value = null; project.value = projects.value.find((item) => item.id === projectId.value)?.name ?? project.value; await loadTimeline(); }
 function selectShot(sceneItem: any, shotItem: any) {
   if (selectedShotId.value !== shotItem.shotId) plannerDecision.value = null;
   selectedSceneId.value = sceneItem.sceneId; selectedShotId.value = shotItem.shotId;
@@ -797,6 +819,7 @@ async function watchJob() {
           <div v-if="item.error_detail" class="uk-text-danger uk-text-small uk-margin-small-top">{{ item.error_detail.slice(0, 120) }}</div>
           <div v-if="item.state === 'reconciling'" class="uk-alert-warning uk-padding-small uk-text-small" role="alert">Результат внешнего запуска неизвестен. Сверьте attempt в ComfyUI. Успех можно зафиксировать только с AssetVersion выходов и совпадающими SHA-256/MIME.</div>
           <ImageExecutionSummary v-if="item.state === 'awaiting_approval' && ['image-edit','image-generate'].includes(item.workbench_kind)" :snapshot="item.image_execution" />
+          <button v-if="['image-edit','image-generate'].includes(item.workbench_kind)" type="button" class="uk-button uk-button-text uk-text-small uk-margin-small-top" @click="toggleCompare(item.id)">{{ compareIds.includes(item.id) ? 'Убрать из сравнения' : 'Сравнить' }}</button>
           <!-- Routing audit block: shown only for queued/awaiting ComfyUI jobs when detail is selected -->
           <div v-if="selectedJobId === item.id && item.adapter_id === 'comfyui' && ['queued','awaiting_approval'].includes(item.state)" class="routing-audit uk-margin-small-top">
             <div v-if="routingLoading" class="uk-text-small uk-text-muted">Загружаем маршрутизацию…</div>
@@ -822,6 +845,7 @@ async function watchJob() {
           <div class="uk-margin-small-top"><button class="uk-button uk-button-text uk-margin-small-right" @click="viewJobDetail(item)">Подробнее</button><button v-if="['succeeded','failed'].includes(item.state)" class="uk-button uk-button-text uk-margin-small-right" @click="viewJobResult(item)">Результат</button><button v-if="item.state === 'awaiting_approval'" class="uk-button uk-button-text uk-margin-small-right" @click="approveQueueJob(item)">Утвердить</button><button v-if="item.state === 'failed'" class="uk-button uk-button-text uk-margin-small-right" @click="retryQueueJob(item)">Повторить</button><button v-if="['queued','leased','running','cancel_requested'].includes(item.state)" class="uk-button uk-button-text uk-text-danger" @click="cancelQueueJob(item)">Отменить</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-margin-small-right" @click="reconcileQueueJob(item, 'success')">Подтвердить успех с выходами</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-text-danger" @click="reconcileQueueJob(item, 'failed')">Зафиксировать ошибку</button></div>
         </article>
         <p v-if="!visibleJobs.length" class="uk-text-muted">Нет задач в этом состоянии.</p>
+        <ResultCompare v-if="compareSides.length === 2" :left="compareSides[0]" :right="compareSides[1]" @reuse="reuseCompare" />
         <section v-if="selectedJobAttempts.length" class="queue-history uk-margin-top" aria-label="История попыток"><h3 class="uk-margin-small-bottom">История попыток</h3><div v-for="attempt in selectedJobAttempts" :key="attempt.id" class="history-row"><div><strong>{{ jobStateLabel(attempt.state) }}</strong><span class="uk-text-small uk-text-muted"> · {{ attempt.node_id || 'исполнитель не назначен' }}</span></div><div class="uk-text-small uk-text-muted">{{ attempt.created_at ? new Date(attempt.created_at).toLocaleString('ru-RU') : '' }}</div><div v-if="typeof attempt.external_run_id === 'string' && attempt.external_run_id" class="history-run-id uk-text-small"><span class="uk-text-muted">external_run_id: </span><code>{{ attempt.external_run_id }}</code></div><div v-if="attempt.error_detail" class="uk-text-danger uk-text-small history-error-detail">{{ attempt.error_detail }}</div></div></section>
       </div>
     </div>
