@@ -544,7 +544,7 @@ app.post<{ Params: { id: string }; Body: { planHash: string; actor: string; retr
   }
   const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state !== 'awaiting_approval') return reply.code(409).send({ code: 'INVALID_STATE' }); if (job.planHash !== request.body.planHash || !request.body.actor) return reply.code(409).send({ code: 'APPROVAL_REQUIRED' }); job.state = 'queued'; return { jobId: job.id, state: job.state };
 });
-app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'reconciling') return reply.code(409).send({ code: 'INVALID_STATE' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
+app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(409).send({ code: 'INVALID_STATE' }); if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'reconciling' || job.state === 'cancelled') return reply.code(409).send({ code: 'INVALID_STATE' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
 app.post<{ Params: { id: string }; Body: { actor: string } }>('/v1/jobs/:id/retry', async (request, reply) => { if (!('jobs' in attempts) || !('retry' in (attempts as any).jobs)) return reply.code(501).send({code:'RETRY_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).jobs.retry(request.params.id, request.body?.actor); } catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='RETRY_BUDGET_EXHAUSTED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); } });
 app.post<{ Params: { id: string } }>('/v1/jobs/:id/claim', async (request, reply) => { const job = jobs.get(request.params.id); if (!job || job.state !== 'queued') return reply.code(409).send({ code: 'INVALID_STATE' }); try { const attempt = (attempts as InMemoryAttemptRepository).claim(job.id); job.state = 'leased'; return { attemptId: attempt.id, fencingToken: attempt.fencingToken }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
 app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; sequence: number } }>('/v1/attempts/:attemptId/heartbeat', async (request, reply) => { try { const a = await attempts.heartbeat(request.params.attemptId, request.body.fencingToken, request.body.sequence); const job = 'jobs' in attempts ? await (attempts as any).jobs.get((a as any).job_id) : jobs.get((a as any).jobId); if (attempts instanceof InMemoryAttemptRepository && job?.state === 'leased') job.state = 'running'; return { attemptId: a.id, state: job?.state ?? a.state, sequence: (a as any).heartbeat_seq ?? (a as any).heartbeatSeq }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
@@ -635,7 +635,10 @@ app.get('/v1/admin/claim-gate', async (request, reply) => {
   if (!('getClaimGate' in attempts)) return reply.code(501).send({ code: 'CLAIM_GATE_STORAGE_UNAVAILABLE' });
   try { return await (attempts as any).getClaimGate(); }
   catch (error) {
-    if ((error as Error).message === 'CLAIM_GATE_MISSING') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'CLAIM_GATE_MISSING') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
     request.log.error('claim gate read failed');
     return reply.code(500).send({ code: 'INTERNAL_ERROR' });
   }
@@ -653,6 +656,8 @@ app.post<{ Body: { paused?: unknown; actor?: unknown; requestId?: unknown } }>('
   try { return await (attempts as any).setClaimGate(body); }
   catch (error) {
     const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
     if (message === 'INVALID_CLAIM_GATE_REQUEST') return reply.code(400).send({ code: 'INVALID_CLAIM_GATE_REQUEST' });
     if (message === 'IDEMPOTENCY_CONFLICT') return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' });
     if (message === 'CLAIM_GATE_MISSING') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
@@ -672,7 +677,10 @@ app.get('/v1/admin/intake-gate', async (request, reply) => {
   if (!('getIntakeGate' in attempts)) return reply.code(501).send({ code: 'INTAKE_GATE_STORAGE_UNAVAILABLE' });
   try { return await (attempts as any).getIntakeGate(); }
   catch (error) {
-    if ((error as Error).message === 'INTAKE_GATE_MISSING') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'INTAKE_GATE_MISSING') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
     request.log.error('intake gate read failed');
     return reply.code(500).send({ code: 'INTERNAL_ERROR' });
   }
@@ -690,6 +698,8 @@ app.post<{ Body: { paused?: unknown; actor?: unknown; requestId?: unknown } }>('
   try { return await (attempts as any).setIntakeGate(body); }
   catch (error) {
     const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
     if (message === 'INVALID_INTAKE_GATE_REQUEST') return reply.code(400).send({ code: 'INVALID_INTAKE_GATE_REQUEST' });
     if (message === 'IDEMPOTENCY_CONFLICT') return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' });
     if (message === 'INTAKE_GATE_MISSING') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
@@ -709,6 +719,8 @@ app.get('/v1/admin/drain-snapshot', async (request, reply) => {
     reply.header('cache-control', 'no-store');
     return snapshot;
   } catch (error) {
+    if ((error as Error).message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if ((error as Error).message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
     request.log.error('drain snapshot read failed');
     return reply.code(500).send({ code: 'INTERNAL_ERROR' });
   }
