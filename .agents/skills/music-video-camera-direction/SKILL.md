@@ -20,6 +20,14 @@ For each shot, state:
 5. **Optics and attention:** proposed lens range, focus plane, depth-of-field intent, focus pull if any, and the detail that must remain readable.
 6. **Edit connection:** screen direction, axis, action phase, music cue confidence, cut-in/cut-out handle and whether the next shot continues or deliberately breaks the move.
 
+## Composition, depth and movement easing
+
+- **Ease the camera to the action.** Specify how the move accelerates and decelerates: a held start followed by a measured ease-in, a brief speed peak on the reveal, then a soft ease-out; or another curve motivated by the subject and music. Movement may be nonlinear and asymmetrical. State where the speed changes happen and what they emphasize. Avoid default linear travel, arbitrary speed ramps, or calling a move “dynamic” without a visible path and landing composition. In English camera notes this is *easing* (ease-in/ease-out), not an extra rig.
+- **Use leading lines as composition, not decoration.** Roads, corridors, stairs, rails, shadows, practical-light beams and curved edges can guide the eye toward the subject or a consequential detail. Name the line's origin, direction and intended endpoint, then check that signs, bright highlights or competing lines do not pull attention away. Curved lines can carry the eye through depth or around an obstruction; use them when the space supplies a credible curve.
+- **Choose what a frame-within-frame reveals and conceals.** Doorways, windows, mirrors, arches, shelving and a foreground shoulder can isolate a subject, suggest a boundary, or connect two spaces. State what the frame occludes, what remains visible through it, and why that partial view matters now. Keep the action, identity cues and continuity landmarks needed for the story unobstructed; avoid adding a random frame edge just to make the image look cinematic.
+- **Design near, middle and far planes.** Identify a physical near-camera layer, the primary subject/action plane, and the background information that should remain legible. Specify their relative positions and any parallax/occlusion as camera and subjects move. Use depth of field to prioritize attention, not to blur away continuity-critical geography, props or the bicycle's defining components. Foreground objects should be plausible in the location and should not intersect the subject unnaturally.
+- **For a storyboard still**, describe the three planes and leading/frame lines only when they materially affect composition. **For a video prompt**, include how those layers move relative to each other during the camera path. Avoid piling several compositional devices into one shot when a single clear device is stronger.
+
 Use real-world measurements only as production intent. A generated prompt cannot guarantee a specific lens, f-stop, rig, path length or motion profile. Describe the visible result and QC it in the actual output.
 
 ## Camera-move palette
@@ -41,6 +49,8 @@ Use real-world measurements only as production intent. A generated prompt cannot
 Complex moves are welcome when their choreography stays legible. Give each move **one primary path** plus at most the secondary axes that support it: for example, a slider move with a small pan to hold the DJ's gaze; a jib rise with a measured tilt to reveal the listening crowd; a drone-style forward glide with a slow yaw to bring the shop entrance into view; or a robot-arm arc that lands on the needle and groove.
 
 For a designed multi-axis pass, write it in beats: **start/hold → travel → reveal or action peak → settle on an edit point**. Identify which elements are stationary, which move, and how near/mid/far planes pass one another. Use a visible foreground reference when parallax matters. Do not stack pan + tilt + roll + zoom + orbit just to make the prompt sound elaborate.
+
+When a move has a shaped speed curve, call out its easing in those beats (for example: held start → gradual acceleration as the doorway clears → brief peak on the reveal → gentle deceleration into the subject's eyeline). A curved track, arc or foreground wipe can enrich the path, but keep the subject's route and the final composition readable.
 
 If one continuous move crosses a geography, actor performance or object interaction that the model cannot keep stable, divide it into separate shots with a clear spatial master, intermediate coverage and a motivated cut. Keep the intended camera vector and screen direction consistent. A match-on-action, graphic match or rhythmic cut may create the impression of a complex move more reliably than one long generated take.
 
@@ -72,3 +82,7 @@ Review the complete generated take, not only the prompt or first frame. Check st
 - the cut preserves or intentionally changes axis, vector, scale and musical energy.
 
 Reject a take for a concrete continuity, geometry, performance or motion defect; revise the path/action or split coverage instead of adding more adjectives or applying an automatic upscale.
+
+## Reference-critical bicycle geometry
+
+When a shot depends on the exact bicycle or rider grip, treat the user's photographed bicycle as the component authority and use a separate exact-source crop for any small part that must read, especially bullhorn bars. Do not rely on the word “bullhorn” alone, a mood reference, a generated contact sheet or a general RefMod bundle. In this project, follow [the fixed-gear/bullhorn reference gate](references/fixed-gear-bullhorn-reference.md): preserve the short forward horns and upward-curved ends, pale mint tape, stem/head-tube relationship, fixed drivetrain and front/rear wheel distinction; supplementary bicycle photos inform silhouette only. Keep the handlebar and both hands large enough in frame to inspect. If the generated bar becomes a drop bar, flat bar or generic road handlebar, if the grip is anatomically impossible, or if tape/shape cannot be verified at full resolution, reject the frame regardless of face, lighting or background quality. Review the complete motion take for bar-shape and hand-contact drift before selecting any trim.

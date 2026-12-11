@@ -1,0 +1,62 @@
+{
+  "1": {
+    "inputs": {
+      "video": "input video is injected from the immutable QwenDirector video reference",
+      "force_rate": 0,
+      "custom_width": 0,
+      "custom_height": 0,
+      "frame_load_cap": 0,
+      "skip_first_frames": 0,
+      "select_every_nth": 1
+    },
+    "class_type": "VHS_LoadVideoPath"
+  },
+  "2": {
+    "inputs": {
+      "images": ["1", 0],
+      "fps": 24,
+      "audio": ["1", 2],
+      "codec": "none",
+      "bit_depth": 8,
+      "color_space": "sRGB"
+    },
+    "class_type": "CreateVideo"
+  },
+  "3": {
+    "inputs": {
+      "video": ["2", 0],
+      "upscaling_mode": "4K",
+      "style": "natural",
+      "preset": 0,
+      "intensity": 0.65,
+      "tone": 0.65,
+      "structure": 1.25,
+      "skin": 0.35,
+      "auto_mask": "on",
+      "motion": "auto",
+      "scene_change_threshold": 0.24,
+      "batch_mode": "temporal sequence",
+      "warmup_frames": 0,
+      "keep_audio": "on",
+      "backend": "auto",
+      "channel_order": "auto",
+      "hdr": "off",
+      "global_tone": 0,
+      "detail": 0.65,
+      "color": 0.6,
+      "runtime_dir": "",
+      "wine_prefix": ""
+    },
+    "class_type": "RH_DLSS5Enhance"
+  },
+  "4": {
+    "inputs": {
+      "codec": "auto",
+      "video": ["3", 1],
+      "format": "auto",
+      "format.codec": "auto",
+      "filename_prefix": "qwendirector/last-record/DLSS5-natural-4K-test"
+    },
+    "class_type": "SaveVideo"
+  }
+}

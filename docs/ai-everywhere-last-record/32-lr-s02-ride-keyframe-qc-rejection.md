@@ -26,3 +26,11 @@ SHA-256: `76d77e9dfaea497ef03811cb1a57a256c01be195b26c388d2254974ad5619bd8`
 5. Проверить пропорции головы, рук, рамы и посадку по нескольким деталям до видео-generation. Один велосипедист и один велосипед.
 
 Пока отдельный пригодный keyframe не прошёл эти проверки, не запускать на основе этого кадра H3 I2VA.
+
+## Дополнение: image-edit job prompt и реальная plate QC — 2026-11-17
+
+Перед generation недостаточно проверить job snapshot и prompt. В MiniMax image-edit graph фактический пользовательский caption может находиться в `TextGenerateV2`; snapshot с правильным текстом не доказывает, что worker передал его в исполняемый graph. Проверять binding конкретного node class в worker и результат после исполнения. В этом проекте пропущенный binding был исправлен в `apps/worker/src/main.ts`.
+
+Для shared Comfy input staging несколько refs одной попытки создаются параллельно: каталог attempt должен создаваться race-safe с последующей проверкой `lstat`/`realpath`, symlink rejection и containment. Не считать обычный `mkdir` без обработки `EEXIST` достаточным.
+
+QC route stills: сравнить выход непосредственно с выбранной исходной night plate и фото велосипеда. Нужны один человек/один байк; bullhorn grip; передний deep-section DURA-ACE carbon wheel; задний shallow-spoke tan-wall wheel; fixed chain; фон должен узнаваемо совпадать с реальной plate. Подходящий свет и лицо не компенсируют неправильное колесо или подменённую улицу. Успешный Comfy job не равен принятому кадру; каждый output оставлять pending и не выбирать до визуального просмотра.

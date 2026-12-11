@@ -35,7 +35,7 @@ if ((tlsCertFile && !tlsKeyFile) || (!tlsCertFile && tlsKeyFile)) throw new Erro
 const fastifyOptions: any = {
   logger: {
     level: process.env.QWEN_LOG_LEVEL ?? 'info',
-    redact: ['req.headers.authorization'],
+    redact: ['req.headers.authorization', 'req.headers["x-qwen-gate-token"]'],
   },
   bodyLimit: apiBodyLimit,
 };
@@ -70,6 +70,12 @@ app.addHook('preHandler', async (request, reply) => {
     if (match?.[2] === 'cancel') return reply.send(await attempts.jobs.cancel(match[1]));
   } catch(e) {
     const error = e as Error & {code?:string};
+    // Migration 029 intake-gate outcomes (jobs/approvals insert or transition to
+    // 'queued'): QD003 = gate paused, QD004 = singleton gate row missing. Intercept
+    // BEFORE the existing mapping so raw SQL messages never reach clients; other
+    // routes keep their current handling.
+    if (error.code === 'QD003') return reply.code(503).send({ code: 'INTAKE_GATE_PAUSED' });
+    if (error.code === 'QD004') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
     const code = ['22P02','23503'].includes(error.code ?? '') ? 'INVALID_INPUT' : error.message;
     const known = ['INVALID_INPUT','INVALID_STATE','NOT_FOUND','APPROVAL_REQUIRED','IDEMPOTENCY_CONFLICT','COMFY_REQUIREMENTS_UNKNOWN'];
     return reply.code(code === 'INVALID_INPUT' ? 400 : code === 'NOT_FOUND' ? 404 : known.includes(code) ? 409 : 500).send({code:known.includes(code) ? code : 'STORAGE_ERROR'});
@@ -303,7 +309,7 @@ app.post<{ Body: { project: string; scene: string; shot: string; projectId?:stri
     const derivedKey = `ui:${createHash('sha256').update(canonicalJson(body)).digest('hex')}`;
     normalizedBody = { ...body, idempotencyKey: derivedKey };
   }
-  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const code = (error as Error).message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code.startsWith('IMAGE_EXECUTION_') || code === 'IMAGE_EDIT_BOUNDARY_INVALID' || code === 'IMAGE_GENERATE_BOUNDARY_INVALID' || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
+  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const err = error as Error & {code?:string}; if (err.code === 'QD003') return reply.code(503).send({ code: 'INTAKE_GATE_PAUSED' }); if (err.code === 'QD004') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' }); const code = err.message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code.startsWith('IMAGE_EXECUTION_') || code === 'IMAGE_EDIT_BOUNDARY_INVALID' || code === 'IMAGE_GENERATE_BOUNDARY_INVALID' || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
   const trimmedKey = normalizedBody.idempotencyKey?.trim() || (body.shotId ? `director:${body.shotId}` : undefined);
   const inputShotId = body.shotId ?? null;
   const resolvedProjectId = body.projectId || randomUUID();
@@ -488,9 +494,25 @@ app.post<{ Body: { nodeId?: string; comfyProbeId?: string } }>('/v1/worker/claim
     const nodeId = request.body?.nodeId ?? '00000000-0000-4000-8000-000000000001';
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(nodeId)) return reply.code(400).send({ code: 'INVALID_NODE_ID' });
     const comfyProbeId = typeof request.body?.comfyProbeId === 'string' && request.body.comfyProbeId.trim() ? request.body.comfyProbeId : undefined;
-    const attempt = await (attempts as any).claimNext(nodeId, comfyProbeId);
+    let attempt: any;
+    try {
+      attempt = await (attempts as any).claimNext(nodeId, comfyProbeId);
+    } catch (error) {
+      // Claim-gate outcomes from migration 027's trigger: QD001 = gate paused
+      // (worker treats 204-no-body exactly like an empty queue), QD002 = the
+      // singleton gate row is missing (system fault -> 503). Any other storage
+      // error is rethrown so Fastify's existing error handler surfaces it.
+      const code = (error as Error & { code?: string }).code;
+      if (code === 'QD001') return reply.code(204).send();
+      if (code === 'QD002') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
+      throw error;
+    }
     if (!attempt) return reply.code(204).send();
-    return { jobId: attempt.jobId, attemptId: attempt.id, fencingToken: Number(attempt.fencing_token), planHash: attempt.planHash, approvedPlanHash: attempt.approvedPlanHash, adapterId: attempt.adapterId, plan: attempt.plan, requiredCapabilities: attempt.requiredCapabilities };
+    // receiptPersistenceVersion: 1 — capability marker for this response only.
+    // Present when the storage backend genuinely supports recordExternalRunId;
+    // absent otherwise (204 and in-memory paths never claim support).
+    const receiptSupported = 'recordExternalRunId' in attempts;
+    return { jobId: attempt.jobId, attemptId: attempt.id, fencingToken: Number(attempt.fencing_token), planHash: attempt.planHash, approvedPlanHash: attempt.approvedPlanHash, adapterId: attempt.adapterId, plan: attempt.plan, requiredCapabilities: attempt.requiredCapabilities, ...(receiptSupported ? { receiptPersistenceVersion: 1 } : {}) };
   }
   const job = [...jobs.values()].find((candidate) => candidate.state === 'queued');
   if (!job) return reply.code(204).send();
@@ -522,7 +544,7 @@ app.post<{ Params: { id: string }; Body: { planHash: string; actor: string; retr
   }
   const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state !== 'awaiting_approval') return reply.code(409).send({ code: 'INVALID_STATE' }); if (job.planHash !== request.body.planHash || !request.body.actor) return reply.code(409).send({ code: 'APPROVAL_REQUIRED' }); job.state = 'queued'; return { jobId: job.id, state: job.state };
 });
-app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(404).send({ code: 'NOT_FOUND' }); if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'reconciling') return reply.code(409).send({ code: 'INVALID_STATE' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
+app.post<{ Params: { id: string } }>('/v1/jobs/:id/cancel', async (request, reply) => { const job = jobs.get(request.params.id); if (!job) return reply.code(409).send({ code: 'INVALID_STATE' }); if (job.state === 'succeeded' || job.state === 'failed' || job.state === 'reconciling' || job.state === 'cancelled') return reply.code(409).send({ code: 'INVALID_STATE' }); job.state = 'cancelled'; return { jobId: job.id, state: job.state }; });
 app.post<{ Params: { id: string }; Body: { actor: string } }>('/v1/jobs/:id/retry', async (request, reply) => { if (!('jobs' in attempts) || !('retry' in (attempts as any).jobs)) return reply.code(501).send({code:'RETRY_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).jobs.retry(request.params.id, request.body?.actor); } catch (e) { const code=(e as Error).message; return reply.code(code==='NOT_FOUND'?404:code==='INVALID_STATE'||code==='RETRY_BUDGET_EXHAUSTED'||code==='COMFY_REQUIREMENTS_UNKNOWN'?409:400).send({code}); } });
 app.post<{ Params: { id: string } }>('/v1/jobs/:id/claim', async (request, reply) => { const job = jobs.get(request.params.id); if (!job || job.state !== 'queued') return reply.code(409).send({ code: 'INVALID_STATE' }); try { const attempt = (attempts as InMemoryAttemptRepository).claim(job.id); job.state = 'leased'; return { attemptId: attempt.id, fencingToken: attempt.fencingToken }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
 app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; sequence: number } }>('/v1/attempts/:attemptId/heartbeat', async (request, reply) => { try { const a = await attempts.heartbeat(request.params.attemptId, request.body.fencingToken, request.body.sequence); const job = 'jobs' in attempts ? await (attempts as any).jobs.get((a as any).job_id) : jobs.get((a as any).jobId); if (attempts instanceof InMemoryAttemptRepository && job?.state === 'leased') job.state = 'running'; return { attemptId: a.id, state: job?.state ?? a.state, sequence: (a as any).heartbeat_seq ?? (a as any).heartbeatSeq }; } catch (e) { return reply.code(409).send({ code: (e as Error).message }); } });
@@ -565,7 +587,187 @@ app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; error?: 
   }
   return await attempts.markUnknown(request.params.attemptId, request.body.fencingToken, request.body.error ?? 'external submit outcome unknown', request.body.externalRunId);
 } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
+// Backend receipt: persist the backend-issued run ID for a live attempt under
+// the same fencing token. Storage without recordExternalRunId (including the
+// in-memory repository) must answer 501 instead of pretending success.
+app.post<{ Params: { attemptId: string }; Body: { fencingToken: number; externalRunId?: unknown } }>('/v1/attempts/:attemptId/receipt', async (request, reply) => {
+  if (!('recordExternalRunId' in attempts)) return reply.code(501).send({ code: 'RECEIPT_STORAGE_UNAVAILABLE' });
+  const body = request.body;
+  const externalRunId = typeof body?.externalRunId === 'string' ? body.externalRunId : undefined;
+  if (!Number.isSafeInteger(body?.fencingToken) || externalRunId === undefined || !externalRunId.trim() || externalRunId.length > 512) {
+    return reply.code(400).send({ code: 'INVALID_EXTERNAL_RUN_ID' });
+  }
+  try {
+    const result = await (attempts as any).recordExternalRunId(request.params.attemptId, body.fencingToken, externalRunId);
+    return reply.code(200).send(result);
+  } catch (error) {
+    const code = (error as Error).message;
+    if (code === 'INVALID_EXTERNAL_RUN_ID') return reply.code(400).send({ code });
+    if (code === 'FENCING_REJECTED_OR_INVALID_STATE') return reply.code(409).send({ code });
+    // Unexpected storage/infrastructure failures must not masquerade as a
+    // definitive fencing conflict: log without exposing IDs or secrets and let
+    // Fastify surface a generic 500 so callers can retry safely.
+    request.log.error('receipt storage failure');
+    return reply.code(500).send({ code: 'RECEIPT_STORAGE_ERROR' });
+  }
+});
 app.post('/v1/admin/reconcile', async (_request, reply) => { if (!('reconcileExpired' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); return (attempts as any).reconcileExpired(); });
+// Claim-gate admin surface. Runs after the global bearer preHandler; on top of
+// it a separate local secret QWEN_CLAIM_GATE_TOKEN must arrive in the
+// x-qwen-gate-token header. Missing/empty env -> 503 before any gate access;
+// wrong/absent header -> 403 before any DB call. Secrets are compared with
+// timingSafeEqual over Buffers of equal length and are never logged, returned,
+// or truncated. The actor label is an operator-supplied marker, not a verified
+// identity. Pausing the gate stops only NEW attempt inserts; producers and
+// already-active tasks keep running.
+function claimGateAuthorized(request: any, reply: any): boolean {
+  const configured = process.env.QWEN_CLAIM_GATE_TOKEN;
+  if (!configured) { reply.code(503).send({ code: 'CLAIM_GATE_ADMIN_UNCONFIGURED' }); return false; }
+  const supplied = request.headers['x-qwen-gate-token'];
+  if (typeof supplied !== 'string') { reply.code(403).send({ code: 'FORBIDDEN' }); return false; }
+  const suppliedBuffer = Buffer.from(supplied, 'utf8');
+  const targetBuffer = Buffer.from(configured, 'utf8');
+  if (suppliedBuffer.length !== targetBuffer.length || !timingSafeEqual(suppliedBuffer, targetBuffer)) { reply.code(403).send({ code: 'FORBIDDEN' }); return false; }
+  return true;
+}
+app.get('/v1/admin/claim-gate', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('getClaimGate' in attempts)) return reply.code(501).send({ code: 'CLAIM_GATE_STORAGE_UNAVAILABLE' });
+  try { return await (attempts as any).getClaimGate(); }
+  catch (error) {
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'CLAIM_GATE_MISSING') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
+    request.log.error('claim gate read failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+app.post<{ Body: { paused?: unknown; actor?: unknown; requestId?: unknown } }>('/v1/admin/claim-gate', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('setClaimGate' in attempts)) return reply.code(501).send({ code: 'CLAIM_GATE_STORAGE_UNAVAILABLE' });
+  const body = request.body as Record<string, unknown> | undefined;
+  // Strict shape check before the repository call: no coercion, no trimming.
+  // The actor value is passed through verbatim as an unverified operator label.
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+      || typeof body.paused !== 'boolean'
+      || typeof body.actor !== 'string' || !body.actor.trim() || body.actor.length > 128
+      || typeof body.requestId !== 'string') return reply.code(400).send({ code: 'INVALID_CLAIM_GATE_REQUEST' });
+  try { return await (attempts as any).setClaimGate(body); }
+  catch (error) {
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'INVALID_CLAIM_GATE_REQUEST') return reply.code(400).send({ code: 'INVALID_CLAIM_GATE_REQUEST' });
+    if (message === 'IDEMPOTENCY_CONFLICT') return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' });
+    if (message === 'CLAIM_GATE_MISSING') return reply.code(503).send({ code: 'CLAIM_GATE_MISSING' });
+    request.log.error('claim gate write failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+// Intake-gate admin surface (migration 029), mirroring the claim-gate contract.
+// Runs after the global bearer preHandler; on top of it the SAME local secret
+// QWEN_CLAIM_GATE_TOKEN must arrive in the x-qwen-gate-token header (claimGateAuthorized).
+// Missing/empty env -> 503 before any gate access; wrong/absent header -> 403 before any
+// repository call. The intake gate only blocks NEW inserts into jobs/approvals and queue
+// transitions; it never touches already-accepted work. Secrets are compared with
+// timingSafeEqual over Buffers of equal length and are never logged or returned.
+app.get('/v1/admin/intake-gate', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('getIntakeGate' in attempts)) return reply.code(501).send({ code: 'INTAKE_GATE_STORAGE_UNAVAILABLE' });
+  try { return await (attempts as any).getIntakeGate(); }
+  catch (error) {
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'INTAKE_GATE_MISSING') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
+    request.log.error('intake gate read failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+app.post<{ Body: { paused?: unknown; actor?: unknown; requestId?: unknown } }>('/v1/admin/intake-gate', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('setIntakeGate' in attempts)) return reply.code(501).send({ code: 'INTAKE_GATE_STORAGE_UNAVAILABLE' });
+  const body = request.body as Record<string, unknown> | undefined;
+  // Strict shape check before the repository call: no coercion, no trimming.
+  // The actor value is passed through verbatim as an unverified operator label.
+  if (!body || typeof body !== 'object' || Array.isArray(body)
+      || typeof body.paused !== 'boolean'
+      || typeof body.actor !== 'string' || !body.actor.trim() || body.actor.length > 128
+      || typeof body.requestId !== 'string') return reply.code(400).send({ code: 'INVALID_INTAKE_GATE_REQUEST' });
+  try { return await (attempts as any).setIntakeGate(body); }
+  catch (error) {
+    const message = (error as Error).message;
+    if (message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if (message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    if (message === 'INVALID_INTAKE_GATE_REQUEST') return reply.code(400).send({ code: 'INVALID_INTAKE_GATE_REQUEST' });
+    if (message === 'IDEMPOTENCY_CONFLICT') return reply.code(409).send({ code: 'IDEMPOTENCY_CONFLICT' });
+    if (message === 'INTAKE_GATE_MISSING') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' });
+    request.log.error('intake gate write failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+// Drain-snapshot admin surface: read-only database snapshot for drain readiness.
+// Same auth chain as intake-gate: global bearer preHandler + claimGateAuthorized.
+// Returns a point-in-time snapshot of gate states, job/attempt counts, and unknown
+// attempt breakdowns. No writes, no external calls, no ready/safeToStop verdict.
+app.get('/v1/admin/drain-snapshot', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('getDrainSnapshot' in attempts)) return reply.code(501).send({ code: 'DRAIN_SNAPSHOT_STORAGE_UNAVAILABLE' });
+  try {
+    const snapshot = await (attempts as any).getDrainSnapshot();
+    reply.header('cache-control', 'no-store');
+    return snapshot;
+  } catch (error) {
+    if ((error as Error).message === 'GATE_OPERATOR_UNCONFIGURED') return reply.code(503).send({ code: 'GATE_OPERATOR_UNCONFIGURED' });
+    if ((error as Error).message === 'GATE_SECURITY_UNSAFE') return reply.code(503).send({ code: 'GATE_SECURITY_UNSAFE' });
+    request.log.error('drain snapshot read failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+
+// Unknown-attempts admin surface: read-only paginated listing of attempts stuck in
+// 'unknown' state. Same auth chain as other admin routes: global bearer preHandler +
+// claimGateAuthorized. Strict query validation before any repository call. No writes,
+// no external calls, no raw exception details or secrets in logs or responses.
+app.get<{ Querystring: { limit?: string; cursor?: string } }>('/v1/admin/unknown-attempts', async (request, reply) => {
+  if (!claimGateAuthorized(request, reply)) return reply;
+  if (!('listUnknownAttempts' in attempts)) return reply.code(501).send({ code: 'ATTEMPT_STORAGE_UNAVAILABLE' });
+
+  // Strict limit validation: must be absent or a plain decimal integer string 1..100.
+  // No signs, spaces, decimals, arrays, or empty strings.
+  const rawLimit = request.query.limit;
+  let limit = 50;
+  if (rawLimit !== undefined) {
+    if (typeof rawLimit !== 'string' || !/^[0-9]{1,3}$/.test(rawLimit)) {
+      return reply.code(400).send({ code: 'INVALID_LIMIT' });
+    }
+    limit = Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+      return reply.code(400).send({ code: 'INVALID_LIMIT' });
+    }
+  }
+
+  // Strict cursor validation: must be absent or a UUID string (8-4-4-4-12 hex).
+  const rawCursor = request.query.cursor;
+  let cursor: string | null = null;
+  if (rawCursor !== undefined) {
+    if (typeof rawCursor !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawCursor)) {
+      return reply.code(400).send({ code: 'INVALID_CURSOR' });
+    }
+    cursor = rawCursor;
+  }
+
+  try {
+    const result = await (attempts as any).listUnknownAttempts(limit, cursor);
+    reply.header('cache-control', 'no-store');
+    return result;
+  } catch (error) {
+    request.log.error('unknown attempts read failed');
+    return reply.code(500).send({ code: 'INTERNAL_ERROR' });
+  }
+});
+
 app.post<{ Params: { attemptId: string }; Body: { decision: 'success'|'failed'; actor: string; manifest?: unknown } }>('/v1/attempts/:attemptId/reconcile', async (request, reply) => { if (!('resolveUnknown' in attempts)) return reply.code(501).send({code:'RECONCILE_STORAGE_UNAVAILABLE'}); try { return await (attempts as any).resolveUnknown(request.params.attemptId,request.body.decision,request.body.actor,request.body.manifest ?? {}); } catch (e) { return reply.code(409).send({code:(e as Error).message}); } });
 app.get<{ Params: { attemptId: string } }>('/v1/attempts/:attemptId/manifest', async (request, reply) => {
   if (!('getManifest' in attempts)) return reply.code(501).send({ code: 'MANIFEST_STORAGE_UNAVAILABLE' });
