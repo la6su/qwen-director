@@ -1,14 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import ImageExecutionSummary from './components/ImageExecutionSummary.vue';
+import ResultCompare from './components/ResultCompare.vue';
 import type { ImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import WorkflowWizard from './components/WorkflowWizard.vue';
+import SolarBlockingReferenceOverlay from './components/SolarBlockingReferenceOverlay.vue';
+import AnimaticView from './components/AnimaticView.vue';
+import { solarVideoCandidates, solarImageCandidates, solarSelectionError, solarJobReferences, solarJobParameters, solarAssetFilename, SOLAR_BLOCKING_INPUT_CANVAS, SOLAR_BLOCKING_OUTPUT_CANVAS } from './solar-blocking';
 import AssetWorkbench from './components/AssetWorkbench.vue';
 import PlannerAssist from './components/PlannerAssist.vue';
 import { normalizeComfyWorkflow } from './workflow-import';
 import { compactImageEditReferences } from './image-edit-references';
+import { JobPollController, jobStateLabel } from './job-polling';
 import type { DirectorTimelinePlan, PlannerContinuityAudit, PlannerContinuityContext } from '@qwendirector/contracts/planner';
-import { compileH3BasePrompt, compileH3Ref2VAPrompt, inspectH3Prompt } from '@qwendirector/contracts/prompt';
+import { compileH3BasePrompt, compileH3Ref2VAPrompt, compileSolarBlockingPrompt, inspectH3Prompt, inspectSolarBlockingPrompt } from '@qwendirector/contracts/prompt';
 import { normalizeH3EventPlan, reviewH3EventCausality, type H3EventPlan } from '@qwendirector/contracts/h3-event-plan';
 import { alignMiniMaxH3Frames } from '@qwendirector/contracts/cinematic';
 import { minimaxDirectorMediaKey, parseMiniMaxDirectorTimeline } from '@qwendirector/workflow-adapters/minimax-director-timeline';
@@ -39,7 +44,7 @@ const h3Length = computed(() => alignMiniMaxH3Frames(Math.max(124, Math.round((N
 watch(h3Length, (next, previous) => { const last=h3Events.value.at(-1); if (h3EventPlanEnabled.value && last?.endFrame === previous) last.endFrame=next; });
 const h3MemoryWarning = computed(() => activeH3Workflow.value && h3Length.value > 56);
 const imageNodeIds = ref(''); const audioNodeIds = ref(''); const videoNodeIds = ref('');
-const profileName = ref('PVE H3 profile');
+const profileName = ref('Sample H3 profile');
 const project = ref('Новый проект');
 const scene = ref('Сцена 01');
 const shot = ref('Shot 01');
@@ -54,6 +59,8 @@ const projects = ref<Array<{id:string;name:string}>>([]);
 const projectFilter = ref('');
 const editorTab = ref<'brief' | 'direction' | 'generation'>('brief');
 const inspectorTab = ref<'references' | 'takes'>('references');
+// «Аниматик»: широкий экран поверх студии; закрытие возвращает студию.
+const animaticOpen = ref(false);
 const visibleProjects = computed(() => { const query = projectFilter.value.trim().toLowerCase(); if (!query) return projects.value; return projects.value.filter((item) => item.id === projectId.value || item.name.toLowerCase().includes(query)); });
 const selectedShotId = ref('');
 const selectedSceneId = ref('');
@@ -97,9 +104,52 @@ const nodeHeartbeatStaleAfterMs = 30_000;
 function isNodeFresh(node: (typeof nodes.value)[number]) { const heartbeatAt = Date.parse(node.heartbeat_at); return node.status === 'online' && Number.isFinite(heartbeatAt) && Date.now() - heartbeatAt <= nodeHeartbeatStaleAfterMs; }
 const onlineNodeCount = computed(() => nodes.value.filter(isNodeFresh).length);
 const staleNodeCount = computed(() => nodes.value.filter((node) => !isNodeFresh(node)).length);
-const workflowProfiles = ref<Array<{id:string;name:string;graph:Record<string,unknown>;boundary:unknown;reference_bindings?:Record<string,any>;graphHash?:string;graph_hash?:string;quality_hint?:string;sampling_steps?:number;loras?:string[];model_stack?:Array<{role:string;nodeClass:string;name:string}>}>>([]);
+const workflowProfiles = ref<Array<{id:string;name:string;active?:boolean;graph:Record<string,unknown>;boundary:unknown;reference_bindings?:Record<string,any>;graphHash?:string;graph_hash?:string;quality_hint?:string;sampling_steps?:number;loras?:string[];model_stack?:Array<{role:string;nodeClass:string;name:string}>}>>([]);
 const selectedWorkflowProfile = computed(() => workflowProfiles.value.find((profile) => profile.id === selectedProfileId.value));
 const activeWorkbenchKind = computed(() => selectedWorkflowProfile.value?.reference_bindings?.workbenchKind ?? workflowWorkbenchKind.value);
+// Solar blocking: путь принимает ровно два входа — видео блокинга (роль
+// «Видео») и первый кадр (роль «First Frame»). Выбор ведётся из Media Pool в
+// панели генерации; другие входы на этом пути не допускаются.
+const solarActive = computed(() => activeWorkbenchKind.value === 'solar-blocking' && adapterId.value === 'comfyui');
+const SOLAR_INPUT = SOLAR_BLOCKING_INPUT_CANVAS;
+const SOLAR_OUTPUT = SOLAR_BLOCKING_OUTPUT_CANVAS;
+const solarVideoAssetId = ref('');
+const solarImageAssetId = ref('');
+const solarVideoAssets = computed(() => solarVideoCandidates(allMediaAssets.value as any[]));
+const solarImageAssets = computed(() => solarImageCandidates(allMediaAssets.value as any[]));
+const solarVideoAsset = computed(() => allMediaAssets.value.find((asset: any) => asset.id === solarVideoAssetId.value) ?? null);
+const solarImageAsset = computed(() => allMediaAssets.value.find((asset: any) => asset.id === solarImageAssetId.value) ?? null);
+const solarReady = computed(() => Boolean(solarVideoAssetId.value && solarImageAssetId.value) && !solarSelectionError(solarVideoAsset.value as any, solarImageAsset.value as any));
+const solarSelectionMessage = computed(() => {
+  if (!solarActive.value) return '';
+  const issue = solarSelectionError(solarVideoAsset.value as any, solarImageAsset.value as any);
+  return issue ?? 'Оба входа выбраны: в задачу уйдут роли «Видео» (блокинг) и «First Frame» (стартовый кадр).';
+});
+watch([solarVideoAssetId, solarImageAssetId], () => {
+  if (!solarActive.value) return;
+  // Панель solar — единственный источник выбора: синхронизируем Media Pool и
+  // фиксированные роли; дополнительные входы не накапливаются.
+  selectedAssetIds.value = [solarVideoAssetId.value, solarImageAssetId.value].filter(Boolean);
+  if (solarVideoAssetId.value) referenceRoles.value[solarVideoAssetId.value] = 'video';
+  if (solarImageAssetId.value) referenceRoles.value[solarImageAssetId.value] = 'first-frame';
+});
+// Локальная подсказка по шестичастному промпту: тот же компилятор, что и на API.
+const solarPromptAdvisory = computed(() => {
+  if (!solarActive.value || !selectedProfileId.value) return null;
+  const warnings: string[] = [];
+  if (!action.value.trim()) warnings.push('Поле «Действие» пусто; убедитесь, что действие описано в общем брифе.');
+  if (!camera.value.trim()) warnings.push('Поле «Камера» пусто; движение камеры должно называться в общем брифе — камера следует блокингу.');
+  // До выбора файлов промпт не компилируется: пустой набор references — это
+  // ещё не ошибка пользователя, SOLAR_BLOCKING_PROMPT_REFERENCE_SET_INVALID не показываем.
+  if (!solarReady.value) return { findings: [], warnings };
+  try {
+    const compiled = compileSolarBlockingPrompt({ prompt: prompt.value, camera: camera.value, action: action.value, composition: composition.value, lighting: lighting.value, sound: sound.value, music: music.value, transition: transition.value }, solarJobReferences(solarVideoAsset.value as any, solarImageAsset.value as any), SOLAR_BLOCKING_INPUT_CANVAS.length);
+    const findings = inspectSolarBlockingPrompt(compiled, { frameCount: SOLAR_BLOCKING_INPUT_CANVAS.length });
+    return { findings, warnings };
+  } catch (error) {
+    return { findings: [{ code: 'SOLAR_BLOCKING_PROMPT_UNAVAILABLE', severity: 'warning' as const, message: `Промпт ещё не компилируется: ${(error as Error).message}` }], warnings };
+  }
+});
 const activeWorkflowClasses = computed(() => {
   const graph = selectedWorkflowProfile.value?.graph;
   if (graph) return Object.values(graph).map((node: any) => node?.class_type).filter((value): value is string => typeof value === 'string');
@@ -115,28 +165,33 @@ const imageKind = computed(() => {
 const activeEngineLabel = computed(() => {
   if (adapterId.value !== 'comfyui') return adapterId.value;
   if (activeWorkbenchKind.value === 'image-edit' || activeWorkbenchKind.value === 'image-generate') return 'Qwen Image 2.1';
+  if (activeWorkbenchKind.value === 'solar-blocking') return 'SolarRenderer H3 · Steppe ×2';
   if (activeWorkbenchKind.value) return `ComfyUI · ${activeWorkbenchKind.value}`;
   return activeWorkflowClasses.value.some((name) => name === 'MiniMaxH3ReferenceToVideo' || name === 'MiniMaxH3ImageToVideo') ? 'MiniMax H3' : 'ComfyUI';
 });
 const activeH3Workflow = computed(() => adapterId.value === 'comfyui' && activeWorkflowClasses.value.some((name) => name === 'MiniMaxH3ReferenceToVideo' || name === 'MiniMaxH3ImageToVideo'));
 const workflowProfileCandidates = ref<Array<{id:string;name:string;graphHash?:string;graph_hash?:string;active:boolean;revision:number;quality_hint?:string;sampling_steps?:number;model_stack?:Array<{role:string;nodeClass:string;name:string}>;reference_bindings?:Record<string,any>}>>([]);
 const profileRevisions = ref<Array<{revision:number;graph_hash:string;created_at:string;boundary?:unknown}>>([]);
-const jobs = ref<Array<{id:string;state:string;project_name:string;scene_title:string;shot_title:string;adapter_id:string;plan_hash:string;attempt_id?:string;attempt_state?:string;lease_expires_at?:string;heartbeat_seq?:number;error_detail?:string;created_at?:string}>>([]);
+const jobs = ref<Array<{id:string;state:string;project_id?:string;project_name:string;scene_title:string;shot_title:string;adapter_id:string;plan_hash:string;attempt_id?:string;attempt_state?:string;lease_expires_at?:string;heartbeat_seq?:number;error_detail?:string;created_at?:string}>>([]);
+const compareIds = ref<string[]>([]);
+const compareImages = ref<Record<string, string>>({});
+function toggleCompare(id: string) { const i = compareIds.value.indexOf(id); if (i >= 0) compareIds.value.splice(i, 1); else { compareIds.value.push(id); if (compareIds.value.length > 2) compareIds.value.shift(); } }
+watch(compareIds, async (ids) => {
+  for (const id of ids) {
+    if (compareImages.value[id]) continue;
+    try {
+      const response = await fetch(`/v1/jobs/${encodeURIComponent(id)}/result`);
+      if (!response.ok) continue;
+      const payload = await response.json();
+      const imageAsset = (payload.assets ?? []).find((a: any) => typeof a?.mimeType === 'string' && a.mimeType.startsWith('image/'));
+      if (imageAsset?.id) compareImages.value = { ...compareImages.value, [id]: `/v1/assets/${imageAsset.id}` };
+    } catch { /* read-only preview; ignore */ }
+  }
+}, { deep: true });
+const compareSides = computed(() => compareIds.value.map((id) => { const item = jobs.value.find((j) => j.id === id) as any; return { label: item ? `${item.project_name} / ${item.shot_title}` : id, snapshot: (item?.image_execution ?? null) as ImageExecution | null, imageUrl: compareImages.value[id] }; }));
+function reuseCompare(side: 'left' | 'right') { const s = compareSides.value[side === 'left' ? 0 : 1]?.snapshot; if (!s || s.version !== 1) return; if (typeof s.seed === 'number') seed.value = s.seed; if (s.canvas.source === 'latent') { if (typeof s.canvas.width === 'number') width.value = s.canvas.width; if (typeof s.canvas.height === 'number') height.value = s.canvas.height; } }
 const jobStateFilter = ref('all');
 const visibleJobs = computed(() => jobStateFilter.value === 'all' ? jobs.value : jobs.value.filter((item) => item.state === jobStateFilter.value));
-const jobStateLabels: Record<string, string> = {
-  awaiting_approval: 'Ожидает утверждения',
-  queued: 'В очереди',
-  leased: 'Назначена',
-  running: 'Выполняется',
-  cancel_requested: 'Отменяется',
-  reconciling: 'Требует проверки',
-  unknown: 'Результат не подтверждён',
-  succeeded: 'Готова',
-  failed: 'Ошибка',
-  cancelled: 'Отменена',
-};
-function jobStateLabel(value: string) { return jobStateLabels[value] ?? value; }
 
 // Routing reason labels — single source of truth for display text.
 const routingReasonLabels: Record<string, string> = {
@@ -160,15 +215,16 @@ const statusLabels: Record<string, string> = {
   'awaiting approval': 'Ожидает утверждения',
   queued: 'В очереди',
   leased: 'Назначена исполнителю',
-  running: 'Генерация…',
-  succeeded: 'Готово',
+  running: 'Выполняется',
+  reconciling: 'Требует проверки',
+  succeeded: 'Готова',
   failed: 'Ошибка',
-  cancelled: 'Отменено',
+  cancelled: 'Отменена',
   error: 'Ошибка',
   'profile ready': 'Профиль готов',
   'profile preflight failed': 'Профиль не прошёл проверку',
 };
-const visibleStatus = computed(() => statusLabels[status.value] ?? status.value);
+const visibleStatus = computed(() => statusLabels[status.value] ?? jobStateLabel(status.value));
 const selectedProfileId = ref('');
 const preflightQualityHint = ref('');
 const preflightOptimizationNodes = ref<string[]>([]);
@@ -185,9 +241,11 @@ let runtimeRequest = 0;
 const runtimeFailed = ref(false);
 const comfyOnline = computed(() => runtimes.value.find(runtime => runtime.id === 'comfyui')?.ok);
 const comfyStatus = computed(() => {
-  if (runtimeFailed.value) return { label: 'ComfyUI: ошибка запроса', cls: 'is-bad' };
+  // Отсутствие API и отсутствие рендера — разные состояния: API-сбой тревожный,
+  // офлайн-ComfyUI — плановый «рендер отключён», экспорт и подготовка формы работают.
+  if (runtimeFailed.value) return { label: 'API: нет ответа', cls: 'is-bad' };
   if (comfyOnline.value === true) return { label: 'ComfyUI готов', cls: 'is-ok' };
-  if (comfyOnline.value === false) return { label: 'ComfyUI недоступен', cls: 'is-bad' };
+  if (comfyOnline.value === false) return { label: 'Рендер отключён', cls: 'is-warn' };
   return { label: 'ComfyUI: нет данных', cls: 'is-warn' };
 });
 const comfyVramSummary = computed(() => (runtimes.value.find((runtime) => runtime.id === 'comfyui')?.resources?.vramDevices ?? []).map((device) => `${device.name}: ${(device.freeBytes / 1024 ** 3).toFixed(1)} / ${(device.totalBytes / 1024 ** 3).toFixed(1)} GiB свободно`).join(' · '));
@@ -345,6 +403,9 @@ const executionEvidenceMemoryDevices = computed(() => Array.isArray(resultExecut
 const selectedProjectName = computed(() => projects.value.find((item) => item.id === projectId.value)?.name ?? project.value);
 const timelineShots = computed(() => timeline.value.flatMap((sceneItem:any) => sceneItem.shots.map((shotItem:any) => ({ ...shotItem, sceneTitle: sceneItem.title }))));
 const activeJobsCount = computed(() => jobs.value.filter((item) => !['succeeded', 'failed', 'cancelled'].includes(item.state)).length);
+// Очередь аниматика — только активные задачи текущего проекта (queued/leased/running),
+// а не произвольное число открытых чужих/awaiting-задач студии.
+const projectActiveJobsCount = computed(() => jobs.value.filter((item) => item.project_id === projectId.value && ['queued', 'leased', 'running'].includes(item.state)).length);
 
 function mediaReference(asset: any, role?: string) {
   const mime = asset.mimeType ?? asset.mime_type ?? '';
@@ -378,6 +439,15 @@ async function createJob() {
     const references = imageKind.value === 'image-edit'
       ? compactImageEditReferences(selectedReferencesForJob)
       : selectedReferencesForJob;
+    // Solar blocking: ровно два входа с фиксированными ролями и фиксированным
+    // холстом; любые другие selections на этот путь не отправляются.
+    let jobReferences = references;
+    let solarParameters: { width: number; height: number; length: number } | null = null;
+    if (solarActive.value) {
+      if (!solarReady.value) { result.value = solarSelectionMessage.value || 'Solar blocking: выберите видео блокинга и первый кадр из Media Pool'; status.value = 'error'; return; }
+      jobReferences = solarJobReferences(solarVideoAsset.value as any, solarImageAsset.value as any);
+      solarParameters = solarJobParameters();
+    }
     let workflow: Record<string, unknown> | undefined;
     if (adapterId.value === 'comfyui') {
       const profile = workflowProfiles.value.find((item) => item.id === selectedProfileId.value);
@@ -417,7 +487,7 @@ async function createJob() {
     const workflowReferenceBindings = adapterId.value === 'comfyui' ? { ...(['fl2va-i2v','i2va-i2v'].includes(selectedProfile?.boundary?.mode ?? '') ? { mode: selectedProfile?.boundary?.mode } : {}), imageNodeIds: imageNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), audioNodeIds: audioNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), videoNodeIds: videoNodeIds.value.split(',').map((value) => value.trim()).filter(Boolean), ...(resolvedWorkbenchKind ? { workbenchKind: resolvedWorkbenchKind, ...(Object.keys(workflowOutputBindings.value).length ? { outputBindings: workflowOutputBindings.value } : {}) } : {}) } : undefined;
     const currentSections = { prompt: prompt.value, camera: camera.value, action: action.value, composition: composition.value, lighting: lighting.value, sound: sound.value, music: music.value, transition: transition.value };
     const appliedPlannerDecision = plannerDecision.value && Object.keys(currentSections).every((key) => currentSections[key as keyof typeof currentSections] === plannerDecision.value?.sections[key]) ? { decisionHash: plannerDecision.value.decisionHash, sessionId: plannerDecision.value.sessionId, continuityAudit: plannerDecision.value.continuityAudit, continuityContext: plannerDecision.value.continuityContext, continuityContextHash: plannerDecision.value.continuityContextHash, provenance: plannerDecision.value.provenance } : undefined;
-    const response = await fetch('/v1/director/jobs', { method: 'POST', headers: {'content-type':'application/json','x-director-idempotency':'content'}, body: JSON.stringify({ project: project.value, scene: scene.value, shot: shot.value, projectId: projectId.value || undefined, sceneId: selectedSceneId.value || undefined, shotId: selectedShotId.value || undefined, ...currentSections, ...(activeH3Workflow.value && h3EventPlan.value ? { eventPlan:h3EventPlan.value } : {}), ...(appliedPlannerDecision ? { plannerDecision: appliedPlannerDecision } : {}), references, adapterId: adapterId.value, width: submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageWidth.value || undefined : width.value, height: submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageHeight.value || undefined : height.value, length: activeH3Workflow.value ? h3Length.value : undefined, seed: submittedImageKind && typeof seed.value === 'number' ? seed.value : undefined, workflow, workflowProfileId: selectedProfileId.value || undefined, workflowProfileName: workflowProfiles.value.find((item) => item.id === selectedProfileId.value)?.name, workflowReferenceBindings }) });
+    const response = await fetch('/v1/director/jobs', { method: 'POST', headers: {'content-type':'application/json','x-director-idempotency':'content'}, body: JSON.stringify({ project: project.value, scene: scene.value, shot: shot.value, projectId: projectId.value || undefined, sceneId: selectedSceneId.value || undefined, shotId: selectedShotId.value || undefined, ...currentSections, ...(activeH3Workflow.value && h3EventPlan.value ? { eventPlan:h3EventPlan.value } : {}), ...(appliedPlannerDecision ? { plannerDecision: appliedPlannerDecision } : {}), references: jobReferences, adapterId: adapterId.value, width: solarParameters ? solarParameters.width : submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageWidth.value || undefined : width.value, height: solarParameters ? solarParameters.height : submittedImageKind === 'image-edit' ? undefined : submittedImageKind === 'image-generate' ? imageHeight.value || undefined : height.value, length: solarParameters ? solarParameters.length : activeH3Workflow.value ? h3Length.value : undefined, seed: submittedImageKind && typeof seed.value === 'number' ? seed.value : undefined, workflow, workflowProfileId: selectedProfileId.value || undefined, workflowProfileName: workflowProfiles.value.find((item) => item.id === selectedProfileId.value)?.name, workflowReferenceBindings }) });
     const payload = await response.json();
     if (!response.ok && typeof payload.code === 'string' && payload.code.startsWith('IMAGE_EXECUTION_')) {
       const reasons: Record<string,string> = {
@@ -446,16 +516,20 @@ async function createJob() {
       return;
     }
     result.value = JSON.stringify(payload, null, 2);
-    if (response.ok) { job.value = { id: payload.jobId, planHash: payload.planHash, imageKind: Boolean(submittedImageKind), imageExecution: payload.imageExecution }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
+    if (response.ok) { jobPoll.invalidate(); job.value = { id: payload.jobId, planHash: payload.planHash, imageKind: Boolean(submittedImageKind), imageExecution: payload.imageExecution }; projectId.value = payload.projectId ?? ''; if (payload.projectId) await loadTimeline(payload.projectId); }
     status.value = response.ok ? 'awaiting approval' : 'error';
   } catch (error) { result.value = String(error); status.value = 'error'; }
 }
 
+let timelineRequest = 0;
 async function loadTimeline(id = projectId.value) {
+  const request = ++timelineRequest;
   if (!id) { timeline.value=[]; directorTimeline.value=null; return; }
   const response = await fetch(`/v1/projects/${id}/timeline`);
+  if (request !== timelineRequest || id !== projectId.value) return;
   if (response.ok) {
     const payload = await response.json();
+    if (request !== timelineRequest || id !== projectId.value) return;
     timeline.value = payload.scenes ?? [];
     directorTimeline.value = payload.directorTimeline ?? null;
     if (!selectedSceneId.value && timeline.value[0]) {
@@ -470,7 +544,47 @@ function selectDirectorTimelineSegment(segment: DirectorTimelinePlan['segments']
 async function loadProjects() {
   const response = await fetch('/v1/projects'); if (!response.ok) return;
   projects.value = (await response.json()).projects;
-  if (!projectId.value && projects.value[0]) { projectId.value = projects.value[0].id; await loadTimeline(); }
+  if (!projectId.value) {
+    // Deep link /?project=<id>&view=animatic: после загрузки выбираем проект по id,
+    // а не первый в списке; неизвестный id — обычный выбор первого проекта.
+    const params = new URLSearchParams(window.location.search);
+    const wanted = params.get('project');
+    const target = wanted && projects.value.some((item) => item.id === wanted) ? wanted : projects.value[0]?.id ?? '';
+    if (target) { projectId.value = target; await loadTimeline(); }
+  }
+  if (new URLSearchParams(window.location.search).get('view') === 'animatic' && projects.value.length && !animaticOpen.value) openAnimatic();
+}
+// «Аниматик»: открытие/закрытие и синхронизация deep link без перезагрузки.
+function syncAnimaticUrl() { try { const url = new URL(window.location.href); if (animaticOpen.value) { if (projectId.value) url.searchParams.set('project', projectId.value); url.searchParams.set('view', 'animatic'); } else url.searchParams.delete('view'); window.history.replaceState(null, '', url.toString()); } catch { /* URL остаётся без изменений */ } }
+function openAnimatic() { animaticOpen.value = true; syncAnimaticUrl(); }
+function closeAnimatic() { animaticOpen.value = false; syncAnimaticUrl(); }
+function openShotFromAnimatic(payload: { sceneId: string; shotId: string }) { const sceneItem = timeline.value.find((item: any) => item.sceneId === payload.sceneId); const shotItem = sceneItem?.shots?.find((item: any) => item.shotId === payload.shotId); closeAnimatic(); if (sceneItem && shotItem) selectShot(sceneItem, shotItem); }
+// «Передать в студию»: аниматик импортировал блокинг и первый кадр в Media Pool.
+// Выбираем шот, адаптер ComfyUI, вкладку «Генерация», активный профиль solar-blocking
+// (в рабочей копии — solar-h3-steppe-v1) и подставляем обе роли. Job не создаём:
+// ручное утверждение не меняется, GPU до «Утвердить» не задействуется.
+const solarTransferMessage = ref('');
+async function handleSolarHandoff(payload: { sceneId: string; shotId: string; videoAssetId: string; imageAssetId: string; videoName: string; imageName: string }) {
+  closeAnimatic();
+  await loadGlobalAssets(); // свежие версии пула: импортированные блокинг и первый кадр
+  const sceneItem = timeline.value.find((item: any) => item.sceneId === payload.sceneId);
+  const shotItem = sceneItem?.shots?.find((item: any) => item.shotId === payload.shotId);
+  if (sceneItem && shotItem) selectShot(sceneItem, shotItem);
+  adapterId.value = 'comfyui';
+  editorTab.value = 'generation';
+  const solarProfiles = workflowProfiles.value.filter((item) => item.reference_bindings?.workbenchKind === 'solar-blocking');
+  const preferredProfile = solarProfiles.find((item) => item.id === 'solar-h3-steppe-v1') ?? solarProfiles.find((item) => item.active) ?? solarProfiles[0];
+  if (preferredProfile) selectedProfileId.value = preferredProfile.id;
+  solarVideoAssetId.value = payload.videoAssetId;
+  solarImageAssetId.value = payload.imageAssetId;
+  solarTransferMessage.value = `Блокинг передан из аниматика: ${payload.videoName} — роль «Видео»; ${payload.imageName} — роль «First Frame». Задача не создана: нажмите «Подготовить задачу», затем утвердите её вручную.`;
+  result.value = solarTransferMessage.value;
+  // Прокрутить к Solar-панели: понятный результат передачи виден сразу
+  // (имена файлов, без UUID); «Понятно» снимает затемнение снаружи.
+  await nextTick();
+  window.requestAnimationFrame(() => {
+    document.getElementById('solar-blocking-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 }
 async function loadGlobalAssets() { const response=await fetch('/v1/assets'); if(response.ok) globalAssets.value=(await response.json()).assets; }
 
@@ -482,7 +596,7 @@ async function createShotCatalog() { const sceneId=selectedSceneId.value || time
 async function renameProjectCatalog() { const current=projects.value.find((item)=>item.id===projectId.value); const name=window.prompt('Новое имя проекта',current?.name ?? ''); if(!name?.trim()||!current)return; const response=await fetch(`/v1/projects/${current.id}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({name})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok) await loadProjects(); }
 async function renameSceneCatalog(item:any) { const title=window.prompt('Новое название сцены',item.title); if(!title?.trim())return; const response=await fetch(`/v1/scenes/${item.sceneId}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({title})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok){plannerDecision.value=null;await loadTimeline();} }
 async function renameShotCatalog(item:any) { const title=window.prompt('Новое название шота',item.title); if(!title?.trim())return; const duration=window.prompt('Длительность (секунды)',String(item.durationSeconds ?? 5)); const durationSeconds=duration === null ? undefined : Number(duration); if(duration !== null && (!Number.isFinite(durationSeconds) || durationSeconds <= 0)) { result.value='Invalid shot duration'; return; } const response=await fetch(`/v1/shots/${item.shotId}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({title,durationSeconds})}); result.value=JSON.stringify(await response.json(),null,2); if(response.ok){plannerDecision.value=null;await loadTimeline();} }
-async function selectProject() { plannerDecision.value=null;selectedSceneId.value = ''; selectedShotId.value = ''; selectedAssetIds.value = []; referenceRoles.value = {}; shotReferencesEdited.value = false; project.value = projects.value.find((item) => item.id === projectId.value)?.name ?? project.value; await loadTimeline(); }
+async function selectProject() { plannerDecision.value=null;selectedSceneId.value = ''; selectedShotId.value = ''; selectedAssetIds.value = []; referenceRoles.value = {}; shotReferencesEdited.value = false; timeline.value = []; directorTimeline.value = null; project.value = projects.value.find((item) => item.id === projectId.value)?.name ?? project.value; await loadTimeline(); }
 function selectShot(sceneItem: any, shotItem: any) {
   if (selectedShotId.value !== shotItem.shotId) plannerDecision.value = null;
   selectedSceneId.value = sceneItem.sceneId; selectedShotId.value = shotItem.shotId;
@@ -608,7 +722,9 @@ async function reconcileQueueJob(item: any, decision: 'success'|'failed') {
     try {
       const outputs = JSON.parse(outputJson);
       if (!Array.isArray(outputs) || !outputs.length) throw new Error('Нужен непустой массив выходов.');
-      manifest = { ...manifest, externalRunId:externalRunId.trim(), outputs };
+      // Проверка непустоты выше использует trim, но в manifest уходит исходная
+      // строка без trim: сервер сверяет сохранённый backend ID побайтово.
+      manifest = { ...manifest, externalRunId, outputs };
     } catch (error) {
       status.value = error instanceof Error ? error.message : 'Некорректный JSON выходов.';
       return;
@@ -686,11 +802,11 @@ async function selectFinalTake(jobId: string, assetVersionId: string) { const re
 async function saveWorkflowProfile() {
   try { const graph = JSON.parse(workflowJson.value); const id = `${profileName.value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'h3-profile'}-${Date.now()}`; const response = await fetch('/v1/workflow-profiles', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ id, name:profileName.value, graph, referenceBindings:{ imageNodeIds:imageNodeIds.value.split(',').map((value)=>value.trim()).filter(Boolean), audioNodeIds:audioNodeIds.value.split(',').map((value)=>value.trim()).filter(Boolean), videoNodeIds:videoNodeIds.value.split(',').map((value)=>value.trim()).filter(Boolean) } }) }); if (!response.ok) throw new Error((await response.json()).code ?? 'PROFILE_SAVE_FAILED'); await loadWorkflowProfiles(); selectedProfileId.value = id; result.value = `Saved workflow profile ${id}`; } catch (error) { result.value = String(error); status.value = 'error'; }
 }
-async function handleWorkflowSave(payload: { name: string; graph: Record<string, unknown>; kind?: 'actor'|'scene'|'prop'|'layout'|'image-edit'|'image-generate'|'refmod-create'; imageNodeIds: string[]; audioNodeIds: string[]; videoNodeIds?: string[]; outputBindings: Record<string,string> }) {
+async function handleWorkflowSave(payload: { name: string; graph: Record<string, unknown>; kind?: 'actor'|'scene'|'prop'|'layout'|'image-edit'|'image-generate'|'refmod-create'|'solar-blocking'; imageNodeIds: string[]; audioNodeIds: string[]; videoNodeIds?: string[]; outputBindings: Record<string,string> }) {
   profileName.value = payload.name; workflowJson.value = JSON.stringify(payload.graph); imageNodeIds.value = payload.imageNodeIds.join(','); audioNodeIds.value = (payload.audioNodeIds ?? []).join(','); videoNodeIds.value = (payload.videoNodeIds ?? []).join(',');
   workflowWorkbenchKind.value = payload.kind; workflowOutputBindings.value = payload.outputBindings ?? {};
   if (payload.kind) {
-    try { const id = `qwen-${payload.kind}-${Date.now()}`; const response = await fetch('/v1/workbenches/profiles', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ id, name:payload.name, kind:payload.kind, graph:payload.graph, imageNodeIds:payload.imageNodeIds, outputBindings:payload.outputBindings }) }); const body = await response.json(); if (!response.ok) throw new Error(body.code ?? 'WORKBENCH_PROFILE_SAVE_FAILED'); await loadWorkflowProfiles(); result.value = `${payload.kind} candidate saved (${id}). It is listed under workflow candidates; run the live schema check, then activate it explicitly before creating a manually approved job.`; status.value = 'candidate saved'; return; } catch (error) { result.value = String(error); status.value = 'error'; return; }
+    try { const id = `qwen-${payload.kind}-${Date.now()}`; const response = await fetch('/v1/workbenches/profiles', { method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify({ id, name:payload.name, kind:payload.kind, graph:payload.graph, imageNodeIds:payload.imageNodeIds, videoNodeIds:payload.videoNodeIds ?? [], outputBindings:payload.outputBindings }) }); const body = await response.json(); if (!response.ok) throw new Error(body.code ?? 'WORKBENCH_PROFILE_SAVE_FAILED'); await loadWorkflowProfiles(); result.value = `${payload.kind} candidate saved (${id}). It is listed under workflow candidates; run the live schema check, then activate it explicitly before creating a manually approved job.`; status.value = 'candidate saved'; return; } catch (error) { result.value = String(error); status.value = 'error'; return; }
   }
   await saveWorkflowProfile(); if (selectedProfileId.value) await testWorkflowProfile();
 }
@@ -702,27 +818,46 @@ onMounted(loadWorkflowProfiles);
 onMounted(loadJobs);
 onMounted(loadGlobalAssets);
 let refreshTimer: number | undefined;
+const jobPoll = new JobPollController({
+  fetchJob: (jobId, signal) => apiFetch(`/v1/jobs/${encodeURIComponent(jobId)}`, { signal }),
+  setTimer: (callback, intervalMs) => window.setInterval(callback, intervalMs),
+  clearTimer: (timer) => window.clearInterval(timer as number),
+  onEvent: (event) => {
+    if (event.type === 'state' && event.snapshot) {
+      status.value = jobStateLabel(event.snapshot.state);
+      result.value = JSON.stringify(event.snapshot.payload, null, 2);
+    } else if (event.type === 'stopped') {
+      // Опрос завершён (терминальное состояние или остановка): статус уже обновлён.
+    }
+  },
+});
 onMounted(() => { refreshTimer = window.setInterval(() => { void loadJobs(); void loadRuntime(); if (selectedJobId.value) { const item = jobs.value.find((job) => job.id === selectedJobId.value); if (item) void viewJobDetail(item); } }, 5000); });
-onUnmounted(() => { if (refreshTimer) window.clearInterval(refreshTimer); if (previewUrl.value) URL.revokeObjectURL(previewUrl.value); });
+onUnmounted(() => { jobPoll.stop(); if (refreshTimer) window.clearInterval(refreshTimer); if (previewUrl.value) URL.revokeObjectURL(previewUrl.value); });
+
+let componentUnmounted = false;
+onUnmounted(() => { componentUnmounted = true; });
+let approvingJobId: string | null = null;
 
 async function approveJob() {
-  if (!job.value) return;
-  const response = await fetch(`/v1/jobs/${job.value.id}/approve`, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ planHash: job.value.planHash, actor: 'local-ui', retryBudget: retryBudget.value }) });
-  result.value = JSON.stringify(await response.json(), null, 2);
-  status.value = response.ok ? 'queued' : 'error';
-  if (response.ok) watchJob();
+  if (!job.value || componentUnmounted) return;
+  const approvedJobId = job.value.id;
+  if (approvingJobId === approvedJobId) return;
+  approvingJobId = approvedJobId;
+  try {
+    const response = await fetch(`/v1/jobs/${encodeURIComponent(approvedJobId)}/approve`, { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ planHash: job.value.planHash, actor: 'local-ui', retryBudget: retryBudget.value }) });
+    const payload = await response.json();
+    if (componentUnmounted || job.value?.id !== approvedJobId) return;
+    result.value = JSON.stringify(payload, null, 2);
+    status.value = response.ok ? 'queued' : 'error';
+    if (response.ok) watchJob();
+  } finally {
+    if (approvingJobId === approvedJobId) approvingJobId = null;
+  }
 }
 
 async function watchJob() {
-  if (!job.value) return;
-  const timer = window.setInterval(async () => {
-    const response = await fetch(`/v1/jobs/${job.value!.id}`);
-    if (!response.ok) return;
-    const payload = await response.json();
-    status.value = payload.state;
-    result.value = JSON.stringify(payload, null, 2);
-    if (payload.state === 'succeeded' || payload.state === 'failed' || payload.state === 'cancelled') window.clearInterval(timer);
-  }, 1500);
+  if (!job.value || componentUnmounted) return;
+  jobPoll.start(job.value.id);
 }
 </script>
 
@@ -739,6 +874,7 @@ async function watchJob() {
       <nav class="studio-header-actions" aria-label="Действия рабочего пространства">
         <button v-if="job" type="button" class="uk-button uk-button-text" @click="exportJobManifest(job.id)">Экспорт</button>
         <a href="#tools-offcanvas" uk-toggle class="uk-button uk-button-default">Инструменты</a>
+        <button type="button" class="uk-button uk-button-default animatic-open-button" @click="openAnimatic">Аниматик</button>
         <a href="#job-offcanvas" uk-toggle class="uk-button uk-button-primary">Задачи <span v-if="activeJobsCount" class="uk-badge">{{ activeJobsCount }}</span></a>
         <a href="#settings-offcanvas" uk-toggle class="uk-button uk-button-default" aria-label="Открыть настройки">Настройки</a>
       </nav>
@@ -770,7 +906,7 @@ async function watchJob() {
         <button class="uk-offcanvas-close" type="button" uk-close aria-label="Закрыть настройки"></button>
         <h2>Настройки</h2>
         <label>API token<input v-model="apiToken" type="password" class="uk-input uk-margin-small-top" autocomplete="off" @change="localStorage.setItem('qwen-api-token', apiToken)"></label>
-        <div class="uk-margin-top"><div class="uk-flex uk-flex-between uk-flex-middle"><strong>Сервисы</strong><button type="button" class="uk-button uk-button-text" @click="loadRuntime">Обновить</button></div><p v-if="runtimeFailed" class="uk-text-danger">Не удалось обновить состояние сервисов.</p><div v-else class="uk-margin-small-top"><span v-for="runtime in runtimes" :key="runtime.id" class="uk-label uk-margin-small-right" :class="runtime.ok === true ? 'uk-label-success' : runtime.ok === false ? 'uk-label-danger' : 'uk-label-warning'">{{ runtime.id }}: {{ runtime.ok === true ? 'доступен' : runtime.ok === false ? 'недоступен' : 'нет данных' }} · {{ runtime.latencyMs }} мс{{ runtime.id === 'comfyui' && runtime.capabilities ? ` · H3 ${runtime.capabilities.h3 ? 'готов' : 'неполон'}` : '' }}</span></div><div v-for="runtime in runtimes.filter((item) => item.id === 'comfyui' && item.capabilities?.optimizationNodes?.length)" :key="`${runtime.id}-optimizations`" class="uk-text-small uk-text-muted uk-margin-small-top">Ускорители PVE: {{ runtime.capabilities?.optimizationNodes?.join(', ') }}</div><div v-for="runtime in runtimes.filter((item) => item.id === 'comfyui' && item.capabilities?.h3Loras?.length)" :key="`${runtime.id}-loras`" class="uk-text-small uk-text-muted uk-margin-small-top">H3 LoRA: {{ runtime.capabilities?.h3Loras?.join(', ') }}</div><div v-if="comfySchemaClasses.length" class="uk-text-small uk-text-muted uk-margin-small-top">Ноды ComfyUI: {{ comfySchemaClasses.join(', ') }}</div></div>
+        <div class="uk-margin-top"><div class="uk-flex uk-flex-between uk-flex-middle"><strong>Сервисы</strong><button type="button" class="uk-button uk-button-text" @click="loadRuntime">Обновить</button></div><p v-if="runtimeFailed" class="uk-text-danger">Не удалось обновить состояние сервисов.</p><div v-else class="uk-margin-small-top"><span v-for="runtime in runtimes" :key="runtime.id" class="uk-label uk-margin-small-right" :class="runtime.ok === true ? 'uk-label-success' : runtime.ok === false ? 'uk-label-danger' : 'uk-label-warning'">{{ runtime.id }}: {{ runtime.ok === true ? 'доступен' : runtime.ok === false ? 'недоступен' : 'нет данных' }} · {{ runtime.latencyMs }} мс{{ runtime.id === 'comfyui' && runtime.capabilities ? ` · H3 ${runtime.capabilities.h3 ? 'готов' : 'неполон'}` : '' }}</span></div><div v-for="runtime in runtimes.filter((item) => item.id === 'comfyui' && item.capabilities?.optimizationNodes?.length)" :key="`${runtime.id}-optimizations`" class="uk-text-small uk-text-muted uk-margin-small-top">Ускорители RENDER: {{ runtime.capabilities?.optimizationNodes?.join(', ') }}</div><div v-for="runtime in runtimes.filter((item) => item.id === 'comfyui' && item.capabilities?.h3Loras?.length)" :key="`${runtime.id}-loras`" class="uk-text-small uk-text-muted uk-margin-small-top">H3 LoRA: {{ runtime.capabilities?.h3Loras?.join(', ') }}</div><div v-if="comfySchemaClasses.length" class="uk-text-small uk-text-muted uk-margin-small-top">Ноды ComfyUI: {{ comfySchemaClasses.join(', ') }}</div></div>
         <div class="uk-margin-top"><div class="uk-flex uk-flex-between uk-flex-middle"><strong>Исполнители</strong><span><button type="button" class="uk-button uk-button-text uk-margin-small-right" @click="reconcileNodes">Проверить stale</button><button type="button" class="uk-button uk-button-text" @click="loadNodes">Обновить</button></span></div><div class="uk-margin-small-top"><span v-for="node in nodes" :key="node.id" class="uk-label uk-margin-small-right" :class="node.status === 'online' ? 'uk-label-success' : 'uk-label-warning'">{{ node.instance_id }}: {{ node.status === 'online' ? 'доступен' : node.status }}</span></div><div v-if="nodes.length && onlineNodeCount === 0" class="uk-alert uk-alert-warning uk-margin-small-top">Нет доступных исполнителей: задачу можно подготовить, но генерация начнётся только после восстановления worker.</div></div>
       </div>
     </div>
@@ -787,6 +923,7 @@ async function watchJob() {
           <div v-if="item.error_detail" class="uk-text-danger uk-text-small uk-margin-small-top">{{ item.error_detail.slice(0, 120) }}</div>
           <div v-if="item.state === 'reconciling'" class="uk-alert-warning uk-padding-small uk-text-small" role="alert">Результат внешнего запуска неизвестен. Сверьте attempt в ComfyUI. Успех можно зафиксировать только с AssetVersion выходов и совпадающими SHA-256/MIME.</div>
           <ImageExecutionSummary v-if="item.state === 'awaiting_approval' && ['image-edit','image-generate'].includes(item.workbench_kind)" :snapshot="item.image_execution" />
+          <button v-if="['image-edit','image-generate'].includes(item.workbench_kind)" type="button" class="uk-button uk-button-text uk-text-small uk-margin-small-top" @click="toggleCompare(item.id)">{{ compareIds.includes(item.id) ? 'Убрать из сравнения' : 'Сравнить' }}</button>
           <!-- Routing audit block: shown only for queued/awaiting ComfyUI jobs when detail is selected -->
           <div v-if="selectedJobId === item.id && item.adapter_id === 'comfyui' && ['queued','awaiting_approval'].includes(item.state)" class="routing-audit uk-margin-small-top">
             <div v-if="routingLoading" class="uk-text-small uk-text-muted">Загружаем маршрутизацию…</div>
@@ -812,7 +949,8 @@ async function watchJob() {
           <div class="uk-margin-small-top"><button class="uk-button uk-button-text uk-margin-small-right" @click="viewJobDetail(item)">Подробнее</button><button v-if="['succeeded','failed'].includes(item.state)" class="uk-button uk-button-text uk-margin-small-right" @click="viewJobResult(item)">Результат</button><button v-if="item.state === 'awaiting_approval'" class="uk-button uk-button-text uk-margin-small-right" @click="approveQueueJob(item)">Утвердить</button><button v-if="item.state === 'failed'" class="uk-button uk-button-text uk-margin-small-right" @click="retryQueueJob(item)">Повторить</button><button v-if="['queued','leased','running','cancel_requested'].includes(item.state)" class="uk-button uk-button-text uk-text-danger" @click="cancelQueueJob(item)">Отменить</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-margin-small-right" @click="reconcileQueueJob(item, 'success')">Подтвердить успех с выходами</button><button v-if="item.state === 'reconciling' && item.attempt_id" class="uk-button uk-button-text uk-text-danger" @click="reconcileQueueJob(item, 'failed')">Зафиксировать ошибку</button></div>
         </article>
         <p v-if="!visibleJobs.length" class="uk-text-muted">Нет задач в этом состоянии.</p>
-        <section v-if="selectedJobAttempts.length" class="queue-history uk-margin-top" aria-label="История попыток"><h3 class="uk-margin-small-bottom">История попыток</h3><div v-for="attempt in selectedJobAttempts" :key="attempt.id" class="history-row"><div><strong>{{ jobStateLabel(attempt.state) }}</strong><span class="uk-text-small uk-text-muted"> · {{ attempt.node_id || 'исполнитель не назначен' }}</span></div><div class="uk-text-small uk-text-muted">{{ attempt.created_at ? new Date(attempt.created_at).toLocaleString('ru-RU') : '' }}<span v-if="attempt.error_detail" class="uk-text-danger"> · {{ attempt.error_detail.slice(0, 90) }}</span></div></div></section>
+        <ResultCompare v-if="compareSides.length === 2" :left="compareSides[0]" :right="compareSides[1]" @reuse="reuseCompare" />
+        <section v-if="selectedJobAttempts.length" class="queue-history uk-margin-top" aria-label="История попыток"><h3 class="uk-margin-small-bottom">История попыток</h3><div v-for="attempt in selectedJobAttempts" :key="attempt.id" class="history-row"><div><strong>{{ jobStateLabel(attempt.state) }}</strong><span class="uk-text-small uk-text-muted"> · {{ attempt.node_id || 'исполнитель не назначен' }}</span></div><div class="uk-text-small uk-text-muted">{{ attempt.created_at ? new Date(attempt.created_at).toLocaleString('ru-RU') : '' }}</div><div v-if="typeof attempt.external_run_id === 'string' && attempt.external_run_id" class="history-run-id uk-text-small"><span class="uk-text-muted">external_run_id: </span><code>{{ attempt.external_run_id }}</code></div><div v-if="attempt.error_detail" class="uk-text-danger uk-text-small history-error-detail">{{ attempt.error_detail }}</div></div></section>
       </div>
     </div>
     <aside v-if="projects.length" class="studio-library" aria-label="Навигатор проекта">
@@ -903,19 +1041,42 @@ async function watchJob() {
         <label v-if="imageKind">Seed изображения<input v-model.number="seed" type="number" min="0" max="9007199254740991" step="1" placeholder="Из профиля" class="uk-input uk-margin-small-top"></label>
         <span v-if="imageKind === 'image-edit'" class="uk-text-small">Холст задаёт граф редактирования.</span>
         <label v-if="imageKind === 'image-generate'">Ширина<input v-model.number="imageWidth" type="number" min="1" step="1" placeholder="Из графа" class="uk-input uk-margin-small-top"></label>
-        <label v-else-if="imageKind !== 'image-edit'">Ширина<input v-model.number="width" type="number" min="64" class="uk-input uk-margin-small-top"></label>
+        <label v-else-if="imageKind !== 'image-edit' && !solarActive">Ширина<input v-model.number="width" type="number" min="64" class="uk-input uk-margin-small-top"></label>
         <label v-if="imageKind === 'image-generate'">Высота<input v-model.number="imageHeight" type="number" min="1" step="1" placeholder="Из графа" class="uk-input uk-margin-small-top"></label>
-        <label v-else-if="imageKind !== 'image-edit'">Высота<input v-model.number="height" type="number" min="64" class="uk-input uk-margin-small-top"></label>
+        <label v-else-if="imageKind !== 'image-edit' && !solarActive">Высота<input v-model.number="height" type="number" min="64" class="uk-input uk-margin-small-top"></label>
         <label v-if="activeH3Workflow">Длительность, сек.<input v-model.number="durationSeconds" type="number" min="0.1" step="0.1" class="uk-input uk-margin-small-top"><span class="uk-text-small uk-text-muted">{{ h3Length }} кадров при 24 fps</span><span v-if="comfyVramSummary" class="uk-display-block uk-text-small uk-text-muted">VRAM сейчас: {{ comfyVramSummary }}. Снимок, не прогноз пикового расхода.</span><span v-if="h3MemoryWarning" class="uk-display-block uk-text-warning uk-text-small">Длинный H3-шот. Перед утверждением проверьте свободную VRAM.</span></label>
       </div>
       <label v-if="adapterId === 'comfyui'" class="uk-display-block uk-margin-top">Профиль workflow<select v-model="selectedProfileId" class="uk-select uk-margin-small-top" @change="loadProfileRevisions"><option value="">Ручной workflow</option><option v-for="profile in workflowProfiles" :key="profile.id" :value="profile.id">{{ profile.name }} · {{ profileModelLabel(profile) }}</option></select></label><div v-if="adapterId === 'comfyui' && selectedProfileIsTurbo" class="uk-text-warning uk-text-small uk-margin-small-top">Turbo 4-step экономит VRAM, но может снизить детализацию — используйте как draft, пока не сравнили 8-step quality-профиль.</div>
       <button v-if="adapterId === 'comfyui' && selectedProfileId" type="button" class="uk-button uk-button-default uk-margin-small-top" @click="preflightProfile">Проверить профиль</button><span v-if="preflightQualityHint" class="quality-hint uk-text-small">Класс профиля: {{ preflightQualityHint === 'quality-8step' ? '8-step quality' : preflightQualityHint === 'draft-4step' ? '4-step draft' : 'не определён' }}</span><span v-if="preflightOptimizationNodes.length" class="optimization-hint uk-text-small">Доступные ускорители: {{ preflightOptimizationNodes.join(', ') }}</span>
+      <section v-if="solarActive" id="solar-blocking-panel" class="solar-panel uk-margin-top" :class="{ 'is-spotlight': Boolean(solarTransferMessage) }" aria-label="Solar blocking">
+        <div class="director-intro"><div><h2>Solar blocking · Blender → SolarRenderer H3</h2><p>Вход: видео блокинга {{ SOLAR_INPUT.width }}×{{ SOLAR_INPUT.height }} · {{ SOLAR_INPUT.length }} кадров · {{ SOLAR_INPUT.fps }} fps и первый кадр той же сетки. Выход: {{ SOLAR_OUTPUT.width }}×{{ SOLAR_OUTPUT.height }} · {{ SOLAR_OUTPUT.fps }} fps · без аудио. Размер удваивает общий шаг Steppe ×2 перед VAEDecode — кадры и тайминг не меняются.</p></div></div>
+        <p v-if="solarTransferMessage" class="solar-transfer-note uk-text-small uk-text-success" role="status">
+          <span>{{ solarTransferMessage }}</span>
+          <button type="button" class="uk-button uk-button-text" @click="solarTransferMessage = ''">Понятно</button>
+        </p>
+        <p v-if="comfyOnline === false && !runtimeFailed" class="uk-text-small uk-text-warning">ComfyUI офлайн — рендер отключён, но подготовка задачи доступна: блокинг и первый кадр уже в Media Pool, задача встанет «К утверждению». GPU не требуется до утверждения; ручное правило утверждения не меняется.</p>
+        <div class="uk-grid-small uk-child-width-1-2@s" uk-grid>
+          <label>Видео блокинга (роль «Видео»)<select v-model="solarVideoAssetId" class="uk-select uk-margin-small-top"><option value="">— не выбрано —</option><option v-for="asset in solarVideoAssets" :key="asset.id" :value="asset.id">{{ solarAssetFilename(asset, 'solar-blocking-video') }}</option></select></label>
+          <label>Первый кадр (роль «First Frame»)<select v-model="solarImageAssetId" class="uk-select uk-margin-small-top"><option value="">— не выбрано —</option><option v-for="asset in solarImageAssets" :key="asset.id" :value="asset.id">{{ solarAssetFilename(asset, 'solar-first-frame') }}</option></select></label>
+        </div>
+        <p class="uk-text-small" :class="solarReady ? 'uk-text-muted' : 'uk-text-warning'">{{ solarSelectionMessage }}</p>
+        <SolarBlockingReferenceOverlay v-if="solarReady" :video-asset-id="solarVideoAssetId" :image-asset-id="solarImageAssetId" :fetch-impl="apiFetch" />
+        <div v-if="solarPromptAdvisory" class="uk-text-small uk-margin-small-top">
+          <p v-for="finding in solarPromptAdvisory.findings" :key="finding.code" class="uk-text-danger">{{ finding.message }}</p>
+          <p v-for="(warning, index) in solarPromptAdvisory.warnings" :key="index" class="uk-text-muted">{{ warning }}</p>
+          <p class="uk-text-muted">Промпт собирается в шестичастный SolarRenderer-формат; секции звука по умолчанию N/A; движущийся свет из блокинга допустим по полю «Освещение».</p>
+        </div>
+      </section>
       <details v-if="adapterId === 'comfyui'" class="studio-advanced uk-margin-top"><summary>Расширенные настройки workflow</summary><details class="studio-revisions uk-margin-top"><summary>Профили и кандидаты · {{ workflowProfileCandidates.length }}</summary><article v-for="profile in workflowProfileCandidates" :key="profile.id" class="uk-margin-small-top"><strong>{{ profile.name }}</strong><span class="uk-text-small"> · {{ profile.active ? 'активен' : 'кандидат' }} · r{{ profile.revision }} · {{ profileModelLabel(profile) }}</span><div class="uk-margin-small-top"><button type="button" class="uk-button uk-button-text" @click="testWorkflowProfileCandidate(profile)">Проверить live schema</button><button v-if="!profile.active" type="button" class="uk-button uk-button-text" @click="profile.reference_bindings?.workbenchKind ? activateWorkbenchProfile(profile) : activateProfileRevision(profile.revision, profile.id)">Активировать</button></div></article><p v-if="!workflowProfileCandidates.length" class="uk-text-small uk-text-muted">Пока нет сохранённых workflow profiles.</p></details><label class="uk-display-block uk-margin-top">Workflow JSON<textarea v-model="workflowJson" class="uk-textarea uk-margin-small-top" rows="5" placeholder="API-format graph with MiniMaxH3ReferenceToVideo"></textarea></label><label class="uk-button uk-button-default uk-margin-small-top">Импортировать JSON из файла<input type="file" accept="application/json,.json" class="uk-hidden" @change="importWorkflowJson"></label><p class="uk-text-small uk-text-muted uk-margin-small-top">Импорт только заполняет редактор. Профиль появится в каталоге после сохранения и проверки.</p><div v-if="selectedProfileId && profileRevisions.length" class="studio-revisions uk-margin-top"><strong>История ревизий</strong><div v-for="revision in profileRevisions" :key="revision.revision" class="uk-flex uk-flex-between uk-flex-middle uk-margin-small-top"><span>r{{ revision.revision }} · <code>{{ revision.graph_hash.slice(0, 12) }}</code></span><button type="button" class="uk-button uk-button-text" @click="activateProfileRevision(revision.revision)">Активировать</button></div></div><div class="uk-grid-small uk-child-width-1-2@s uk-margin-top" uk-grid><label>Название профиля<input v-model="profileName" class="uk-input uk-margin-small-top"></label><div class="uk-flex uk-flex-bottom"><button type="button" class="uk-button uk-button-default" :disabled="!workflowJson.trim()" @click="saveWorkflowProfile">Сохранить профиль</button></div></div><div class="uk-grid-small uk-child-width-1-2@s uk-margin-top" uk-grid><label>Image node IDs<input v-model="imageNodeIds" class="uk-input uk-margin-small-top" placeholder="7,8,9"></label><label>Audio node IDs<input v-model="audioNodeIds" class="uk-input uk-margin-small-top" placeholder="10,11"></label><label>Video node IDs<input v-model="videoNodeIds" class="uk-input uk-margin-small-top" placeholder="12,13"></label></div></details>
       </section>
-      <footer class="editor-footer"><div><span class="studio-status" role="status"><span class="status-dot"></span>{{ visibleStatus }}</span><small v-if="adapterId === 'comfyui' && comfyOnline === false">Последняя проверка показала, что ComfyUI недоступен.</small></div><button class="uk-button uk-button-primary" :disabled="!prompt.trim() || status === 'submitting' || (adapterId === 'comfyui' && comfyOnline === false)">{{ status === 'submitting' ? 'Подготавливаем…' : 'Подготовить задачу' }}</button></footer>
+      <footer class="editor-footer"><div><span class="studio-status" role="status"><span class="status-dot"></span>{{ visibleStatus }}</span><small v-if="runtimeFailed">API не отвечает — состояние рендера неизвестно.</small><small v-else-if="adapterId === 'comfyui' && comfyOnline === false">ComfyUI офлайн — рендер отключён. {{ solarActive ? 'Задачу можно подготовить: она встанет «К утверждению», GPU до утверждения не задействуется.' : 'Генерация недоступна, пока рендер не вернётся.' }}</small></div><button class="uk-button uk-button-primary" :title="solarActive && comfyOnline === false && !runtimeFailed ? 'ComfyUI офлайн: задача будет подготовлена и встанет «К утверждению»; GPU не требуется до утверждения' : undefined" :disabled="!prompt.trim() || status === 'submitting' || (adapterId === 'comfyui' && comfyOnline === false && !solarActive) || (solarActive && !solarReady)">{{ status === 'submitting' ? 'Подготавливаем…' : 'Подготовить задачу' }}</button></footer>
       <p v-if="imagePlanError && status === 'error'" role="alert">{{ imagePlanError }}</p>
       <ImageExecutionSummary v-if="job?.imageKind && status === 'awaiting approval'" :snapshot="job.imageExecution" />
       <label v-if="job && status === 'awaiting approval'" class="uk-display-inline-block uk-margin-top uk-margin-left">Повторы после ошибки<input v-model.number="retryBudget" type="number" min="0" max="10" step="1" class="uk-input uk-form-small studio-retry-input"></label><button v-if="job && status === 'awaiting approval'" type="button" class="uk-button uk-button-secondary uk-margin-top uk-margin-left" @click="approveJob">Утвердить</button>
+      <p v-if="status === 'awaiting approval'" class="uk-text-small uk-text-muted studio-approval-hint">
+        Этап «К утверждению»: задача создана и ждёт явного «Утвердить». GPU не задействован — рендер начнётся только после утверждения, когда исполнитель возьмёт задачу.
+        <template v-if="adapterId === 'comfyui' && comfyOnline === false && !runtimeFailed">ComfyUI сейчас офлайн (рендер отключён): задача может стоять в очереди, но не выполнится, пока рендер не вернётся.</template>
+      </p>
       <details v-if="result" class="studio-technical uk-margin-top"><summary>Технические сведения</summary><pre class="uk-margin-small-top">{{ result }}</pre></details>
       <div v-if="resultPayload?.assets?.length" class="uk-card uk-card-secondary uk-card-body uk-margin-top"><strong>{{ resultPayload.attempt_state === 'succeeded' ? 'Выберите финальный дубль' : 'Файлы попытки ожидают подтверждения' }}</strong><div v-for="asset in resultPayload.assets" :key="asset.id" class="uk-margin-small-top"><button type="button" class="uk-button uk-button-text" @click="previewAssetVersion(asset)">{{ asset.logicalName }} · {{ asset.mimeType }}</button><button v-if="asset.selectable" type="button" class="uk-button uk-button-default uk-margin-small-left" @click="selectFinalTake(resultPayload.job_id, asset.id)">{{ resultPayload.selected_asset_version_id === asset.id ? 'Выбран' : 'Выбрать' }}</button><div class="uk-text-small uk-text-muted"><code>{{ asset.sha256?.slice(0, 16) }}</code> · источник {{ asset.provenance?.source || asset.provenance?.adapter || 'зафиксирован' }}</div></div><div v-if="resultPayload.selected_asset_version_id" class="uk-margin-small-top">Выбранная версия: {{ resultPayload.selected_asset_version_id }}</div><div v-if="previewUrl && previewAsset" class="uk-margin-top"><video v-if="previewAsset.mimeType?.startsWith('video/')" class="uk-width-1-1" controls playsinline :src="previewUrl"></video><audio v-else-if="previewAsset.mimeType?.startsWith('audio/')" controls class="uk-width-1-1" :src="previewUrl"></audio><img v-else-if="previewAsset.mimeType?.startsWith('image/')" class="uk-width-1-1" :src="previewUrl" :alt="previewAsset.logicalName"><a class="uk-button uk-button-default uk-margin-small-top" :href="previewUrl" :download="previewAsset.logicalName">Скачать ассет</a></div></div>
     </form>
@@ -927,11 +1088,22 @@ async function watchJob() {
       </div><div v-else class="empty-media"><strong>Пока нет референсов</strong><p>Добавьте кадр, видео или звук — они останутся в локальной медиатеке.</p></div><div class="media-import-meta"><select v-model="importAssetKind" class="uk-select uk-form-small" aria-label="Тип нового ассета"><option value="reference">Референс</option><option value="actor">Персонаж</option><option value="scene">Локация</option><option value="prop">Предмет</option><option value="audio">Аудио</option><option value="layout">Layout</option><option value="video">Видео</option></select><input v-model="importAssetTags" class="uk-input uk-form-small" placeholder="Теги через запятую" aria-label="Теги нового ассета"></div><label class="media-upload" :class="{ 'is-loading': importingAsset }"><input type="file" :disabled="importingAsset" @change="importAsset"><span>{{ importingAsset ? 'Добавляем…' : '＋ Добавить референс' }}</span><small>Локальная неизменяемая версия</small></label></section>
       <section v-else class="takes-panel"><article v-if="resultExecutionEvidence" class="uk-card uk-card-secondary uk-card-body uk-margin-small-bottom"><div class="uk-flex uk-flex-between uk-flex-middle"><strong>Происхождение результата</strong><span class="uk-text-small uk-text-warning">Нужен просмотр</span></div><div class="uk-margin-small-top uk-text-small"><div v-if="resultExecutionEvidence.workflow?.profileId">Профиль: <code>{{ resultExecutionEvidence.workflow.profileId }}</code></div><div v-if="resultExecutionEvidence.workflow?.mode || resultExecutionEvidence.workflow?.workbenchKind">Режим: {{ resultExecutionEvidence.workflow.mode || resultExecutionEvidence.workflow.workbenchKind }}</div><div v-if="resultExecutionEvidence.workflow?.profileGraphHash">Профильный graph hash: <code>{{ resultExecutionEvidence.workflow.profileGraphHash.slice(0, 16) }}</code></div><div v-if="resultExecutionEvidence.workflow?.effectiveGraphHash">Отправленный graph hash: <code>{{ resultExecutionEvidence.workflow.effectiveGraphHash.slice(0, 16) }}</code></div><div v-if="resultExecutionEvidence.settings">Параметры: {{ resultExecutionEvidence.settings.width ?? '—' }}×{{ resultExecutionEvidence.settings.height ?? '—' }}<template v-if="resultExecutionEvidence.settings.frameCount"> · {{ resultExecutionEvidence.settings.frameCount }} кадров ({{ (resultExecutionEvidence.settings.frameCount / 24).toFixed(2) }} с)</template><template v-if="resultExecutionEvidence.settings.seed !== undefined"> · seed {{ resultExecutionEvidence.settings.seed }}</template></div><div v-if="resultExecutionEvidence.runtime?.comfyuiVersion || resultExecutionEvidence.runtime?.pytorchVersion">Runtime: ComfyUI {{ resultExecutionEvidence.runtime.comfyuiVersion || '—' }}<template v-if="resultExecutionEvidence.runtime.pytorchVersion"> · PyTorch {{ resultExecutionEvidence.runtime.pytorchVersion }}</template></div><div v-for="device in executionEvidenceMemoryDevices" :key="device.name">VRAM наблюдение · {{ device.name }}: минимум свободно {{ (device.minimumObservedFreeBytes / 1024 ** 3).toFixed(1) }} / {{ (device.vramTotalBytes / 1024 ** 3).toFixed(1) }} GiB</div></div><p class="uk-text-small uk-text-muted uk-margin-small-top uk-margin-remove-bottom">Техническое происхождение, не оценка качества. VRAM — наблюдение за устройством и другими процессами за время job, не peak конкретного workflow. Перед выбором дубля проверьте изображение и звук.</p></article><div v-if="resultPayload?.assets?.length"><div class="take-toolbar"><p>Просмотрите варианты и выберите финальный дубль.</p><div><button type="button" class="take-nav" :disabled="resultAssets.length < 2" @click="previewTakeAt(-1)" aria-label="Предыдущий дубль">←</button><span>{{ activeTakeIndex >= 0 ? activeTakeIndex + 1 : '—' }} / {{ resultAssets.length }}</span><button type="button" class="take-nav" :disabled="resultAssets.length < 2" @click="previewTakeAt(1)" aria-label="Следующий дубль">→</button></div></div><div v-for="(asset, index) in resultAssets" :key="asset.id" class="take-row" :class="{ 'is-previewed': activeTakeIndex === index, 'is-final': resultPayload.selected_asset_version_id === asset.id }"><button type="button" class="take-name" @click="previewAssetVersion(asset)"><span class="take-number">{{ String(index + 1).padStart(2, '0') }}</span><span>{{ asset.logicalName }}</span></button><button v-if="asset.selectable" type="button" class="uk-button uk-button-default" @click="selectFinalTake(resultPayload.job_id, asset.id)">{{ resultPayload.selected_asset_version_id === asset.id ? 'Финальный' : 'Выбрать' }}</button></div></div><div v-else class="empty-media"><strong>Здесь появятся дубли</strong><p>Откройте результат задачи из очереди, чтобы просмотреть и утвердить финальный вариант.</p></div></section>
     </aside>
+    <AnimaticView v-if="animaticOpen" :project-id="projectId" :project-name="selectedProjectName" :scenes="timeline" :selected-shot-id="selectedShotId" :comfy-label="comfyStatus.label" :comfy-cls="comfyStatus.cls" :queue-count="projectActiveJobsCount" :fetch-impl="apiFetch" @close="closeAnimatic" @open-shot="openShotFromAnimatic" @solar-handoff="handleSolarHandoff" />
   </main>
 </template>
 
 <style>
 :root { color-scheme: dark; --bg:#111418; --surface:#181c22; --surface-raised:#20252d; --line:#303742; --text:#f1f4f7; --muted:#97a1af; --accent:#63a7ff; --accent-deep:#367ed7; --success:#58c994; --danger:#ed7a87; }
+/* UIkit красит заголовки почти в чёрный: внутри тёмной студии (включая
+   offcanvas-панели «Инструменты»/«Задачи»/«Настройки») явно светлые. */
+.studio-shell h2, .studio-shell h3, .studio-shell h4, .studio-shell h5, .studio-shell h6 { color: var(--text); }
+.studio-shell .uk-offcanvas-bar h2, .studio-shell .uk-offcanvas-bar h3, .studio-shell .uk-offcanvas-bar h4 { color: var(--text); }
+/* Solar-панель: деликатные границы; после передачи — затемнение снаружи,
+   пока пользователь не нажмёт «Понятно». */
+.solar-panel { border: 1px solid #333d4b; border-radius: 12px; padding: 12px 14px; background: #171c23; }
+.solar-panel.is-spotlight { box-shadow: 0 0 0 200vmax rgba(7, 9, 13, .58), 0 0 0 1px #4c5b73; }
+.solar-transfer-note { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.solar-transfer-note .uk-button { padding: 0; font-size: 11px; }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--text); font-family:Inter, ui-sans-serif, system-ui, sans-serif; }
 .studio-shell { display:grid; grid-template-columns:272px minmax(530px, 1fr) 318px; grid-template-rows:auto 1fr; gap:24px; max-width:1680px; min-height:100dvh; margin:0 auto; padding:18px 24px 30px; }
@@ -955,7 +1127,7 @@ body { margin:0; background:var(--bg); color:var(--text); font-family:Inter, ui-
 .stage-preview{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.62;filter:saturate(.8)}.shot-stage.has-reference .stage-grid{z-index:1}.shot-stage.has-reference .stage-content,.shot-stage.has-reference .stage-meta{z-index:2}.shot-stage.has-reference:after{position:absolute;inset:0;background:linear-gradient(90deg,rgba(12,16,22,.9),rgba(12,16,22,.2) 72%);content:''}
 .take-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0 8px;color:var(--muted);font-size:11px}.take-toolbar p{margin:0;line-height:1.35}.take-toolbar>div{display:flex;align-items:center;gap:6px;white-space:nowrap}.take-nav{width:25px;height:25px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--text);cursor:pointer}.take-nav:disabled{opacity:.35;cursor:not-allowed}.take-row{border:1px solid transparent;border-radius:8px;padding:8px 6px}.take-row.is-previewed{border-color:#426b96;background:#202f40}.take-row.is-final{box-shadow:inset 2px 0 var(--success)}.take-name{display:flex;align-items:center;gap:8px;min-width:0;border:0;background:transparent;color:var(--text);cursor:pointer;text-align:left;font-size:11px}.take-name span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.take-number{color:var(--muted);font-variant-numeric:tabular-nums}
 .shot-row-wrap{display:flex;align-items:center;border:1px solid transparent;border-radius:8px;margin:2px 0}.shot-row-wrap.is-active{background:#263c58;border-color:#34587e;box-shadow:inset 2px 0 var(--accent)}.shot-row-wrap:hover{background:#1d222a}.shot-row-wrap .shot-row{flex:1;margin:0;border:0}.shot-row-wrap.is-active .shot-row{background:transparent}.shot-tools{display:flex;gap:1px;padding-right:5px;opacity:0}.shot-row-wrap:hover .shot-tools,.shot-row-wrap.is-active .shot-tools{opacity:.8}.shot-tools button{border:0;background:transparent;color:var(--muted);padding:3px;cursor:pointer;font-size:11px}.shot-tools button:disabled{opacity:.25;cursor:not-allowed}
-.queue-history{border-top:1px solid var(--line);padding-top:14px}.history-row{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.35}.history-row:last-child{border-bottom:0}
+.queue-history{border-top:1px solid var(--line);padding-top:14px}.history-row{padding:10px 0;border-bottom:1px solid var(--line);line-height:1.35;min-width:0}.history-row:last-child{border-bottom:0}.history-run-id{margin-top:4px;min-width:0;overflow-wrap:anywhere;word-break:break-word}.history-run-id code{user-select:all;-webkit-user-select:all;white-space:break-spaces;overflow-wrap:anywhere}.history-error-detail{margin-top:4px;min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .routing-audit{border:1px solid #2a3340;border-radius:8px;padding:8px 10px;background:#161b22}.routing-node-row{padding:4px 0;border-bottom:1px solid #1e2530}.routing-node-row:last-child{border-bottom:0}
 .timeline-strip{margin:14px 0;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:#171c22}.timeline-header{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:10px;letter-spacing:.12em}.timeline-header small{letter-spacing:0;font-size:11px}.timeline-track{display:flex;gap:6px;margin-top:10px;overflow-x:auto;padding-bottom:2px}.timeline-shot{display:grid;gap:3px;min-width:130px;padding:9px 10px;border:1px solid var(--line);border-radius:7px;background:#20262e;color:var(--text);text-align:left;cursor:pointer}.timeline-shot:hover,.timeline-shot.is-active{border-color:var(--accent);background:#263c58}.timeline-shot span,.timeline-shot small{color:var(--muted);font-size:10px}.timeline-shot strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .timeline-shot em{display:block;color:var(--muted);font-style:normal;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

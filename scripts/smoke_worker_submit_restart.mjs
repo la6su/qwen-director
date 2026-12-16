@@ -16,18 +16,6 @@ async function seed(pool, ids) {
   await pool.query("insert into jobs(id,shot_id,state,plan_hash,idempotency_key,request_hash,adapter_id,plan_json) values($1,$2,'awaiting_approval',$3,$4,$5,'mock',$6)", [ids.job, ids.shot, 'plan', `smoke-restart-${ids.job}`, `smoke-restart-request-${ids.job}`, JSON.stringify(workflow)]);
 }
 
-async function cleanup(pool, ids) {
-  await pool.query('delete from attempt_manifests where attempt_id in (select id from attempts where job_id=$1)', [ids.job]);
-  await pool.query('delete from attempt_assets where attempt_id in (select id from attempts where job_id=$1)', [ids.job]);
-  await pool.query('delete from attempts where job_id=$1', [ids.job]);
-  await pool.query('delete from approvals where job_id=$1', [ids.job]);
-  await pool.query('delete from jobs where id=$1', [ids.job]);
-  await pool.query('delete from nodes where id=$1', [ids.node]);
-  await pool.query('delete from shots where id=$1', [ids.shot]);
-  await pool.query('delete from scenes where id=$1', [ids.scene]);
-  await pool.query('delete from projects where id=$1', [ids.project]);
-}
-
 async function parent() {
   const ids = { project: randomUUID(), scene: randomUUID(), shot: randomUUID(), job: randomUUID(), node: randomUUID() };
   process.env.QWEN_STORAGE = 'postgres';
@@ -36,7 +24,6 @@ async function parent() {
   let server;
   let lockClient;
   const children = [];
-  let seedStarted = false;
 
   try {
     // Verify we are on the dedicated test database and no foreign jobs exist.
@@ -50,7 +37,6 @@ async function parent() {
     const foreignJobs = await pool.query('select count(*)::int as cnt from jobs');
     assert.equal(foreignJobs.rows[0].cnt, 0, 'no pre-existing jobs allowed before seed');
 
-    seedStarted = true;
     await seed(pool, ids);
     const { PgAttemptRepository } = await import('../apps/api/src/pg-repository.ts');
     const repo = new PgAttemptRepository(pool);
@@ -163,12 +149,9 @@ async function parent() {
       }
     }
     if (server) { server.closeAllConnections(); await new Promise((resolve) => server.close(resolve)); }
-    try {
-      if (seedStarted) await cleanup(pool, ids);
-    } finally {
-      if (lockClient) lockClient.release(true);
-      await pool.end();
-    }
+    // Keep synthetic rows for inspection; the next run requires a fresh test DB.
+    if (lockClient) lockClient.release(true);
+    await pool.end();
   }
 }
 
