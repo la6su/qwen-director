@@ -1,4 +1,4 @@
-export type WorkbenchKind = 'actor' | 'scene' | 'prop' | 'layout' | 'image-edit' | 'image-generate' | 'refmod-create' | 'video-enhance';
+export type WorkbenchKind = 'actor' | 'scene' | 'prop' | 'layout' | 'image-edit' | 'image-generate' | 'refmod-create' | 'video-enhance' | 'solar-blocking';
 
 export type WorkbenchContract = {
   kind: WorkbenchKind;
@@ -17,6 +17,7 @@ export const WORKBENCH_CONTRACTS: readonly WorkbenchContract[] = [
   { kind: 'image-generate', displayName: 'Qwen Image 2.1 text to image', requiredInputs: ['prompt'], outputSlots: ['image'], assetKind: 'reference' },
   { kind: 'refmod-create', displayName: 'MiniMax H3 RefMod', requiredInputs: ['prompt'], outputSlots: ['refmod'], assetKind: 'actor' },
   { kind: 'video-enhance', displayName: 'Video enhancement', requiredInputs: ['prompt'], outputSlots: ['video'], assetKind: 'video' },
+  { kind: 'solar-blocking', displayName: 'Solar blocking (H3 structure to video)', requiredInputs: ['prompt'], outputSlots: ['video'], assetKind: 'video' },
 ];
 
 export function getWorkbenchContract(kind: WorkbenchKind): WorkbenchContract {

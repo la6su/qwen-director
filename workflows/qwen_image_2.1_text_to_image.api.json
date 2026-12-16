@@ -72,7 +72,7 @@
     "class_type": "SaveImageAdvanced",
     "inputs": {
       "images": ["8", 0],
-      "filename_prefix": "qwendirector/AI-Everywhere/refmod",
+      "filename_prefix": "qwendirector/sample-film/refmod",
       "format": "png",
       "format.bit_depth": "8-bit",
       "format.input_color_space": "sRGB"

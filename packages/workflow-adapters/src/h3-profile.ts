@@ -7,13 +7,14 @@ export interface H3WorkflowProfile {
   boundary: ReturnType<typeof validateH3Workflow> | ReturnType<typeof validateH3RefModWorkflow>; referenceBindings?: H3ReferenceBinding & { mode?: 'refmod-i2v' | 'i2va-i2v' | 'fl2va-i2v' };
   /** Deterministic quality metadata derived from the immutable graph, used for A/B provenance. */
   qualityHint: 'draft-4step' | 'quality-8step' | 'unknown'; samplingSteps?: number; loras: string[];
-  modelStack: Array<{ role: 'diffusion' | 'lora' | 'text-encoder' | 'vae'; nodeClass: string; name: string }>;
+  modelStack: Array<{ role: 'diffusion' | 'lora' | 'text-encoder' | 'vae' | 'latent-upscaler'; nodeClass: string; name: string }>;
 }
 
 export function deriveModelStack(graph: ComfyApiWorkflow) {
   const loaders = [
     ['UNETLoader', 'unet_name', 'diffusion'], ['CheckpointLoaderSimple', 'ckpt_name', 'diffusion'],
     ['LoraLoader', 'lora_name', 'lora'], ['LoraLoaderModelOnly', 'lora_name', 'lora'], ['MiniMaxH3PDDAccApply', 'pdd_file', 'lora'],
+    ['SolarRendererLoraLoader', 'lora_name', 'lora'], ['SteppeLoadUpscaler', 'model_name', 'latent-upscaler'],
     ['CLIPLoader', 'clip_name', 'text-encoder'], ['VAELoader', 'vae_name', 'vae'],
   ] as const;
   return Object.entries(graph).flatMap(([, node]) => loaders.flatMap(([nodeClass, input, role]) => {
