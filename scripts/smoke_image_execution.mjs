@@ -5,7 +5,7 @@ import { prepareWorkbenchGraph } from '../packages/workflow-adapters/src/workben
 
 const load = async name => JSON.parse(await readFile(new URL('../workflows/' + name, import.meta.url), 'utf8'));
 const base = await load('qwen_image_2.1_text_to_image.api.json');
-const imported = await load('last_record_qwen_image21_storyboard_two_character_shop_v1.api.json');
+const imported = await load('qwen_image21_storyboard_two_character_shop_v1.api.json');
 const edit = prepareWorkbenchGraph('image-edit', imported.graph);
 const generate = (input = {}, graph = base) => resolveImageExecution('image-generate', graph, input);
 

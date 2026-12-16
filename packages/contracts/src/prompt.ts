@@ -202,3 +202,84 @@ export function compileH3BasePrompt(fields: DirectorPromptFields, options: { mod
 export function compileH3Fl2VAPrompt(fields: DirectorPromptFields, frameCount: number): string {
   return compileH3BasePrompt(fields, { mode: 'fl2va', frameCount });
 }
+
+export const SOLAR_BLOCKING_PROMPT_SECTIONS = ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music'] as const;
+
+/**
+ * Six-part SolarRenderer prompt from the job brief. The H3 Qwen3-VL text encoder
+ * of SolarRendererConditioning reads both references as videos: <Video 1> is the
+ * structure video (the Blender blocking pass), <Video 2> the first frame. Picture
+ * and Audio labels do not exist on this path and are rejected by the inspection.
+ */
+export function compileSolarBlockingPrompt(fields: DirectorPromptFields, references: H3ReferencePromptInput[] = [], frameCount = 158): string {
+  const videoReferences = references.filter((reference) => reference.type === 'video');
+  const imageReferences = references.filter((reference) => reference.type === 'image');
+  if (videoReferences.length !== 1 || imageReferences.length !== 1) throw new Error('SOLAR_BLOCKING_PROMPT_REFERENCE_SET_INVALID');
+  if (imageReferences[0].role !== 'first-frame') throw new Error('SOLAR_BLOCKING_PROMPT_FIRST_FRAME_REQUIRED');
+  const summary = fields.prompt?.trim();
+  if (!summary) throw new Error('EMPTY_DIRECTOR_PROMPT');
+  if (!Number.isInteger(frameCount) || frameCount < 22 || (frameCount - 5) % 17 !== 0) throw new Error('SOLAR_BLOCKING_PROMPT_FRAME_COUNT_INVALID');
+  // Fixed sentences follow the installed SolarRenderer caption skill
+  // (custom_nodes/SolarRenderer/skills/solarrenderer-caption/conditions.py):
+  // the structure input is described as a grey block-out, the first frame is
+  // fully preserved, and the summary carries the trained
+  // "[keyframe completion + reference generation]" prefix.
+  const subjectDefinitions = [
+    "<Video 1> is an untextured grey block-out of the scene, rendered from the same camera as the target video, giving the layout, the large geometry, the characters' bodies, their motion and the camera of every frame.",
+    '<Video 2> is the first frame of [Shot 1], held still.',
+  ].join('\n');
+  const summaryLead = 'The target video begins from <Video 2> and follows the frame-by-frame structure and motion of <Video 1>.';
+  const retentionAnalysis = [
+    "<Video 1> (frame-by-frame layout, geometry, motion and camera): attribute_transfer - the layout, large shapes, character bodies, motion and camera are followed exactly; small objects, materials and colours are not given by <Video 1> and are the target video's own; moving light sources visible in <Video 1> may carry into the target video exactly as the shot brief's lighting describes; the grey look of <Video 1> is not shown.",
+    "<Video 2> ([Shot 1] first frame): fully_preserved - the composition, subjects, materials, colours and lighting of <Video 2> are the target video's first frame.",
+  ].join('\n');
+  const visualLines = [
+    fields.action?.trim() && `Action: ${fields.action.trim()}`,
+    fields.camera?.trim() && `Camera: ${fields.camera.trim()}`,
+    fields.composition?.trim() && `Composition: ${fields.composition.trim()}`,
+    fields.lighting?.trim() && `Lighting: ${fields.lighting.trim()}`,
+    fields.transition?.trim() && `Transition: ${fields.transition.trim()}`,
+  ].filter((value): value is string => Boolean(value));
+  // One job brief maps onto the trained six-part form: the main prompt is the
+  // description; separate fields only add their lines instead of repeating the
+  // whole text.
+  const description = [summary, ...visualLines].join(' ');
+  const shotDescription = `[Shot 1] The shot begins from <Video 2>. ${description}`;
+  return [
+    `subject_definitions:\n${subjectDefinitions}`,
+    `summary:\n[keyframe completion + reference generation] ${summaryLead} ${summary}`,
+    `retention_analysis:\n${retentionAnalysis}`,
+    `detailed_description:\n${shotDescription}`,
+    `overall_soundscape:\n${fields.sound?.trim() || 'N/A'}`,
+    `non_diegetic_music:\n${fields.music?.trim() || 'N/A'}`,
+  ].join('\n\n');
+}
+
+/** Static protocol lint for the SolarRenderer prompt. It cannot judge creative intent or rendered quality. */
+export function inspectSolarBlockingPrompt(prompt: string, options: { frameCount?: number } = {}): H3PromptFinding[] {
+  const findings: H3PromptFinding[] = [];
+  const fieldPattern = new RegExp(`^\\s*(${SOLAR_BLOCKING_PROMPT_SECTIONS.join('|')})\\s*:`, 'gim');
+  const fieldMatches = [...prompt.matchAll(fieldPattern)];
+  const names = fieldMatches.map((match) => match[1].toLowerCase());
+  if (SOLAR_BLOCKING_PROMPT_SECTIONS.some((field) => names.filter((name) => name === field).length !== 1) || SOLAR_BLOCKING_PROMPT_SECTIONS.some((field, index) => names.indexOf(field) !== index)) {
+    findings.push({ code: 'SOLAR_BLOCKING_PROMPT_SCHEMA', severity: 'error', message: 'Шестичастный SolarRenderer prompt должен содержать все секции в порядке subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music.' });
+  }
+  if (!/<Video\s+1>/i.test(prompt) || !/<Video\s+2>/i.test(prompt)) {
+    findings.push({ code: 'SOLAR_BLOCKING_PROMPT_LABELS_MISSING', severity: 'error', message: 'Prompt обязан обозначать <Video 1> (structure video) и <Video 2> (first frame).' });
+  }
+  if (/<(?:Picture|Audio)\s+\d+>/i.test(prompt)) {
+    findings.push({ code: 'SOLAR_BLOCKING_PROMPT_FOREIGN_LABEL', severity: 'error', message: 'На пути SolarRenderer читаются только метки <Video 1>/<Video 2>; метки Picture/Audio недопустимы.' });
+  }
+  const bodyIndex = names.indexOf('detailed_description');
+  if (bodyIndex >= 0) {
+    const bodyStart = fieldMatches[bodyIndex].index! + fieldMatches[bodyIndex][0].length;
+    const bodyEnd = fieldMatches[bodyIndex + 1]?.index ?? prompt.length;
+    const body = prompt.slice(bodyStart, bodyEnd);
+    if (!/^\s*\[Shot\s+1\]/i.test(body)) findings.push({ code: 'SOLAR_BLOCKING_PROMPT_SHOT_SEQUENCE', severity: 'error', message: 'detailed_description должен начинаться с [Shot 1].' });
+  }
+  const frameCount = options.frameCount;
+  if (frameCount !== undefined && (!Number.isInteger(frameCount) || frameCount < 22 || (frameCount - 5) % 17 !== 0)) {
+    findings.push({ code: 'SOLAR_BLOCKING_FRAME_COUNT', severity: 'error', message: 'Длительность должна соответствовать сетке 17k+5 кадров SolarRenderer (по умолчанию 158).' });
+  }
+  return findings;
+}
