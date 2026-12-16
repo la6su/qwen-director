@@ -7,6 +7,7 @@ import { validateH3Workflow, validateH3RefModWorkflow, preflightH3Runtime, prefl
 import type { ImageExecution } from './image-execution.js';
 import type { WorkbenchKind } from './workbenches.js';
 import { validateWorkbenchGraph, validateWorkbenchRuntimeSchema } from './workbench-catalog.js';
+import { validateSolarBlockingRuntimeSchema } from './solar-blocking.js';
 
 export class AmbiguousComfySubmitError extends Error {
   readonly code = 'EXTERNAL_SUBMIT_UNKNOWN';
@@ -335,7 +336,14 @@ export class ComfyWorkbenchExecutor extends ComfyPromptExecutor {
     if (this.kind === 'refmod-create' && !process.env.QWEN_COMFY_REFMODS_ROOT) throw new Error('COMFY_REFMOD_ROOT_REQUIRED');
     const response = await fetch(`${this.baseUrl}/object_info`);
     if (!response.ok) throw new Error(`COMFY_OBJECT_INFO_${response.status}`);
-    validateWorkbenchRuntimeSchema(this.workflow, await response.json() as Record<string, any>);
+    const info = await response.json() as Record<string, any>;
+    if (this.kind === 'solar-blocking') {
+      // Standard solar preflight on top of the schema: local model catalog membership,
+      // staged reference path safety. Nothing here triggers a weight download or load.
+      validateSolarBlockingRuntimeSchema(info, this.workflow);
+    } else {
+      validateWorkbenchRuntimeSchema(this.workflow, info);
+    }
     this.preparedEvidence = await this.captureExecutionEvidence(ctx, { workbenchKind: this.kind });
   }
 

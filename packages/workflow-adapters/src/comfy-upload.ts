@@ -3,7 +3,7 @@ export async function uploadComfyReference(baseUrl: string, content: Uint8Array,
   if (subfolder && (subfolder.startsWith('/') || subfolder.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || !/^[a-zA-Z0-9_-]+$/.test(part)))) throw new Error('INVALID_REFERENCE_SUBFOLDER');
   const form = new FormData(); form.append('image', new Blob([content as unknown as BlobPart]), filename);
   // ComfyUI's `type` is a storage target (input/temp/output), not a media MIME.
-  // Passing `image`/`audio` makes the endpoint return HTTP 500 on current PVE.
+  // Passing `image`/`audio` makes the endpoint return HTTP 500 on current RENDER.
   form.append('type', 'input'); form.append('overwrite', 'true');
   if (subfolder) form.append('subfolder', subfolder);
   const response = await fetch(`${baseUrl}/upload/image`, { method:'POST', body:form, signal: AbortSignal.timeout(30_000) });

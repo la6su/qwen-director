@@ -2,7 +2,22 @@ import { createHash } from 'node:crypto';
 import { getWorkbenchContract, type WorkbenchKind } from './workbenches.js';
 import { validateComfyApiWorkflowSchema } from './comfy-schema.js';
 import { resolveWorkbenchImageBindings } from './workbench-image-bindings.js';
+import { validateSolarBlockingGraph, SOLAR_BLOCKING_REQUIRED_CLASSES } from './solar-blocking.js';
+import { validateSteppeImageUpscaleChain } from './steppe-upscale.js';
 export { resolveWorkbenchImageBindings } from './workbench-image-bindings.js';
+export {
+  validateSolarBlockingGraph, bindSolarBlockingInputs, probeSolarBlockingVideo, assertSolarBlockingVideoProbe,
+  preflightSolarBlockingRuntime, validateSolarBlockingRuntimeSchema, isSolarCompatibleSteppeModel, isSolarCompatibleUnet,
+  assertSolarBlockingSteppeWeightOnDisk, assertSolarBlockingStagedFiles, SOLAR_BLOCKING_STEPPE_WEIGHT_DIR,
+  SOLAR_BLOCKING_CANVAS, SOLAR_BLOCKING_MODELS, SOLAR_BLOCKING_SAMPLING, SOLAR_BLOCKING_REQUIRED_CLASSES, SOLAR_BLOCKING_WORKFLOW_FILE,
+} from './solar-blocking.js';
+// Shared Steppe ×2 operation (pure graph transformation + local weight checks).
+export {
+  applySteppeUpscaleToGraph, detectSteppeUpscale, collectSteppeModelNames, validateSteppeImageUpscaleChain,
+  STEPPE_UPSCALE_FACTOR, STEPPE_H3_VIDEO_MODEL, STEPPE_WAN_2_1_MODEL, WAN_2_1_VAE_NAME, QWEN_2_1_VAE_NAMES,
+  type SteppeUpscaleFamily, type SteppeUpscaleDetection, type SteppeUpscaleResult, type SteppeSizeChange,
+} from './steppe-upscale.js';
+export { assertSteppeModelWeightsOnDisk, STEPPE_MODEL_WEIGHT_DIR } from './steppe-weights.js';
 
 /** Canonical API workflow filenames from the Director Studio parity target. */
 export const WORKBENCH_WORKFLOW_SPECS: Record<WorkbenchKind, { fileName: string; requiredClasses: readonly string[] }> = {
@@ -14,6 +29,7 @@ export const WORKBENCH_WORKFLOW_SPECS: Record<WorkbenchKind, { fileName: string;
   'image-generate': { fileName: 'qwen_image_2.1_text_to_image.api.json', requiredClasses: ['UNETLoader', 'CLIPLoader', 'VAELoader', 'QwenImage21Cache', 'TextEncodeQwenImage21', 'EmptyLatentImage', 'KSampler', 'VAEDecode', 'SaveImageAdvanced'] },
   'refmod-create': { fileName: 'h3_refmod_create.api.json', requiredClasses: ['VAELoader', 'H3RefModCreateFromFolder'] },
   'video-enhance': { fileName: 'video_enhance_dlss5.api.json', requiredClasses: ['VHS_LoadVideoPath', 'CreateVideo', 'RH_DLSS5Enhance', 'SaveVideo'] },
+  'solar-blocking': { fileName: 'solar_blocking_h3_steppe.api.json', requiredClasses: [...SOLAR_BLOCKING_REQUIRED_CLASSES] },
 };
 
 function canonicalJson(value: unknown): string {
@@ -58,7 +74,7 @@ export function prepareWorkbenchGraph(kind: WorkbenchKind, source: Record<string
 export function resolveWorkbenchOutputBindings(kind: WorkbenchKind, graph: Record<string, any>, bindings?: Record<string, string>) {
   if (kind === 'refmod-create') return {};
   const contract = getWorkbenchContract(kind);
-  const saverTypes = kind === 'video-enhance' ? ['SaveVideo'] : ['SaveImage', 'SaveImageAdvanced'];
+  const saverTypes = kind === 'video-enhance' || kind === 'solar-blocking' ? ['SaveVideo'] : ['SaveImage', 'SaveImageAdvanced'];
   const nodeIds = Object.entries(graph).filter(([, node]) => saverTypes.includes(node?.class_type)).map(([id]) => id).sort();
   if (!nodeIds.length) throw new Error(`WORKBENCH_OUTPUT_NODES_MISSING:${kind}`);
   if (!bindings && nodeIds.length === 1) return { [nodeIds[0]]: contract.outputSlots[0] };
@@ -169,6 +185,20 @@ export function validateWorkbenchGraph(kind: WorkbenchKind, graph: Record<string
     const digest = digestWorkflow(graph);
     if (expectedDigest && digest.toLowerCase() !== expectedDigest.toLowerCase()) throw new Error('WORKBENCH_WORKFLOW_DIGEST_MISMATCH');
     return { digest, classes: [...classes, `contract:${contract.outputSlots.join(',')}`], outputBindings: resolvedOutputBindings, imageNodeIds: resolvedImageNodeIds, videoNodeIds: boundVideos };
+  }
+  if (kind === 'solar-blocking') {
+    const boundary = validateSolarBlockingGraph(graph, { imageNodeIds, videoNodeIds, outputBindings });
+    const digest = digestWorkflow(graph);
+    if (expectedDigest && digest.toLowerCase() !== expectedDigest.toLowerCase()) throw new Error('WORKBENCH_WORKFLOW_DIGEST_MISMATCH');
+    return { digest, classes: [...classes, `contract:${contract.outputSlots.join(',')}`], outputBindings: resolvedOutputBindings, imageNodeIds: boundary.imageNodeIds, videoNodeIds: boundary.videoNodeIds };
+  }
+  // Explicit Steppe ×2 chains on image workbenches must keep the exact
+  // Qwen VAE -> Wan VAE -> Steppe -> Wan decode -> saver shape; anything else
+  // (double upscale, mixed families, temporal upscale) is rejected here. The
+  // check triggers only on Steppe nodes: previously saved graphs (which may
+  // legitimately use VAEEncode without Steppe) keep their digest untouched.
+  if ((kind === 'image-edit' || kind === 'image-generate') && (classes.includes('SteppeLoadUpscaler') || classes.includes('SteppeUpscaleLatent'))) {
+    validateSteppeImageUpscaleChain(graph);
   }
   if (kind === 'image-edit') {
     const encoders = Object.entries(graph).filter(([, node]) => node?.class_type === 'TextEncodeQwenImage21');

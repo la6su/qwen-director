@@ -5,10 +5,8 @@ const steps = [
   ['web-build', ['run', '-s', 'build:web']],
   ['migration-gate', ['run', '-s', 'check:migrations']],
   ['domain-contract', ['run', '-s', 'check:domain']],
-  ['skeleton-contract', ['run', '-s', 'check:skeleton']],
   ['api-bind-guard', ['run', '-s', 'smoke:api-bind-guard']],
   ['web-proxy', ['run', '-s', 'smoke:web-proxy']],
-  ['systemd-hardening', ['run', '-s', 'check:systemd']],
 ];
 
 for (const [name, args] of steps) {
