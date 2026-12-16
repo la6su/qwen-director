@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
-import { compileDirectorPrompt, compileH3BasePrompt, compileH3Fl2VAPrompt, compileH3Ref2VAPrompt, compileQwenImageEditPrompt, getDirectorPromptCompleteness, inspectH3Prompt, type DirectorPromptFields, type H3PromptMode } from '@qwendirector/contracts/prompt';
+import { compileDirectorPrompt, compileH3BasePrompt, compileH3Fl2VAPrompt, compileH3Ref2VAPrompt, compileQwenImageEditPrompt, compileSolarBlockingPrompt, getDirectorPromptCompleteness, inspectH3Prompt, inspectSolarBlockingPrompt, type DirectorPromptFields, type H3PromptMode } from '@qwendirector/contracts/prompt';
 import { createH3WorkflowProfile, createH3RefModWorkflowProfile, deriveModelStack } from '@qwendirector/workflow-adapters/h3-profile';
-import { prepareWorkbenchGraph, validateWorkbenchGraph } from '@qwendirector/workflow-adapters/workbench-catalog';
+import { prepareWorkbenchGraph, validateWorkbenchGraph, SOLAR_BLOCKING_CANVAS } from '@qwendirector/workflow-adapters/workbench-catalog';
+import { validateSolarBlockingParameters, validateSolarBlockingReferences } from './solar-blocking.js';
 import { resolveImageExecution } from '@qwendirector/workflow-adapters/image-execution';
 import type { WorkbenchKind } from '@qwendirector/workflow-adapters/workbenches';
 import { buildPlannerContinuityContext, createPlannerDecision, hashPlannerContinuityContext, normalizePlannerContinuityAudit, type PlannerContinuityAudit, type PlannerContinuityContext } from '@qwendirector/contracts/planner';
@@ -128,7 +129,7 @@ export class PgJobRepository {
         if (body.workflowProfileId) { const stored=(await c.query('select id,name,graph,graph_hash,boundary,reference_bindings from workflow_profiles where id=$1 and active=true',[body.workflowProfileId])).rows[0]; if (!stored) throw new Error('WORKFLOW_PROFILE_NOT_ACTIVE'); source=stored.graph; body.workflowReferenceBindings = { ...(stored.reference_bindings ?? {}), ...(stored.boundary?.outputBindings ? { outputBindings: stored.boundary.outputBindings } : {}) }; }
         if (!source) throw new Error('INVALID_WORKFLOW_PLAN');
         const workbenchKind = body.workflowReferenceBindings?.workbenchKind;
-        if (workbenchKind && ['actor','scene','prop','layout','image-edit','image-generate','refmod-create','video-enhance'].includes(workbenchKind)) {
+        if (workbenchKind && ['actor','scene','prop','layout','image-edit','image-generate','refmod-create','video-enhance','solar-blocking'].includes(workbenchKind)) {
           source = prepareWorkbenchGraph(workbenchKind as WorkbenchKind, source);
           const validation = validateWorkbenchGraph(workbenchKind as WorkbenchKind, source, undefined, body.workflowReferenceBindings?.outputBindings, body.workflowReferenceBindings?.imageNodeIds, body.workflowReferenceBindings?.videoNodeIds);
           workflowProfile = { schemaVersion: '1.0', id: body.workflowProfileId ?? `${workbenchKind}-custom`, name: body.workflowProfileName ?? `${workbenchKind} workbench`, graph: source, graphHash: createHash('sha256').update(canonicalJson(source)).digest('hex'), boundary: { workbenchKind, outputBindings: validation.outputBindings }, referenceBindings: { ...body.workflowReferenceBindings, imageNodeIds: validation.imageNodeIds, videoNodeIds: validation.videoNodeIds }, qualityHint: 'unknown', loras: [], modelStack: deriveModelStack(source) };
@@ -160,12 +161,16 @@ export class PgJobRepository {
         if (references.some((reference:any) => reference.type === 'audio' ? !mimeById.get(reference.assetVersionId)?.startsWith('audio/') : reference.type === 'video' ? !mimeById.get(reference.assetVersionId)?.startsWith('video/') : !mimeById.get(reference.assetVersionId)?.startsWith('image/'))) throw new Error('REFERENCE_MIME_MISMATCH');
       }
       if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind === 'video-enhance' && references.some((reference:any) => reference.type !== 'video')) throw new Error('VIDEO_ENHANCE_VIDEO_REFERENCE_REQUIRED');
-      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'video-enhance' && references.some((reference:any) => reference.type !== 'image')) throw new Error('WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED');
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind === 'solar-blocking') {
+        // Exactly one Blender structure video and one first-frame image, any order.
+        validateSolarBlockingReferences(references);
+      }
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'video-enhance' && workflowProfile.boundary.workbenchKind !== 'solar-blocking' && references.some((reference:any) => reference.type !== 'image')) throw new Error('WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED');
       if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind === 'video-enhance') {
         const expected = workflowProfile.referenceBindings?.videoNodeIds?.length ?? 0;
         if (references.filter((reference: any) => reference.type === 'video').length !== expected || expected !== 1) throw new Error('VIDEO_ENHANCE_REFERENCE_COUNT_MISMATCH');
       }
-      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'refmod-create' && workflowProfile.boundary.workbenchKind !== 'video-enhance') {
+      if (workflowProfile && 'workbenchKind' in workflowProfile.boundary && workflowProfile.boundary.workbenchKind !== 'refmod-create' && workflowProfile.boundary.workbenchKind !== 'video-enhance' && workflowProfile.boundary.workbenchKind !== 'solar-blocking') {
         const expected = workflowProfile.referenceBindings?.imageNodeIds?.length ?? 0;
         if (references.filter((reference: any) => reference.type === 'image').length !== expected) throw new Error('WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH');
       }
@@ -187,13 +192,16 @@ export class PgJobRepository {
       const boundaryMode = workflowProfile && !('workbenchKind' in workflowProfile.boundary) ? workflowProfile.boundary.mode : undefined;
       const planLength = boundaryMode === 'fl2va-i2v' || boundaryMode === 'i2va-i2v' ? Number(body.length ?? 124) : body.length;
       const workbenchKind = workflowProfile && 'workbenchKind' in workflowProfile.boundary ? workflowProfile.boundary.workbenchKind : undefined;
+      if (workbenchKind === 'solar-blocking') validateSolarBlockingParameters({ width: body.width, height: body.height, length: body.length });
       const h3PromptMode: H3PromptMode | undefined = workbenchKind ? undefined : boundaryMode === 'fl2va-i2v' ? 'fl2va' : boundaryMode === 'i2va-i2v' ? 'i2va' : workflowProfile ? 'ref2va' : undefined;
       const eventPlan = body.eventPlan ? normalizeH3EventPlan(body.eventPlan, Number(planLength ?? body.length ?? 124)) : undefined;
       if (eventPlan && !h3PromptMode) throw new Error('H3_EVENT_PLAN_REQUIRES_H3_WORKFLOW');
       const { eventPlan: _eventPlanInput, ...basePromptFields } = body;
       const promptFields: DirectorPromptFields = { ...basePromptFields, ...(eventPlan ? { eventPlan } : {}) };
       const compiledPrompt = workbenchKind
-        ? workbenchKind === 'image-edit' ? compileQwenImageEditPrompt(promptFields, references) : compileDirectorPrompt(promptFields)
+        ? workbenchKind === 'image-edit' ? compileQwenImageEditPrompt(promptFields, references)
+          : workbenchKind === 'solar-blocking' ? compileSolarBlockingPrompt(promptFields, references, SOLAR_BLOCKING_CANVAS.length)
+          : compileDirectorPrompt(promptFields)
         : boundaryMode === 'fl2va-i2v' ? compileH3Fl2VAPrompt(promptFields, Number(planLength))
           : boundaryMode === 'i2va-i2v' ? compileH3BasePrompt(promptFields, { mode: 'i2va', frameCount: Number(planLength ?? 124) })
           : boundaryMode === undefined || boundaryMode === 'r2v-2stage-veda' || boundaryMode === 'refmod-i2v' ? compileH3Ref2VAPrompt(promptFields, references, Number(planLength ?? body.length ?? 124))
@@ -212,11 +220,18 @@ export class PgJobRepository {
         }),
       } : undefined;
       if (promptInspection?.findings.some((finding) => finding.severity === 'error')) throw new Error(`H3_PROMPT_CONTRACT_INVALID:${promptInspection.findings.filter((finding) => finding.severity === 'error').map((finding) => finding.code).join(',')}`);
+      if (workbenchKind === 'solar-blocking') {
+        const solarFindings = inspectSolarBlockingPrompt(compiledPrompt, { frameCount: SOLAR_BLOCKING_CANVAS.length });
+        if (solarFindings.some((finding) => finding.severity === 'error')) throw new Error(`H3_PROMPT_CONTRACT_INVALID:${solarFindings.filter((finding) => finding.severity === 'error').map((finding) => finding.code).join(',')}`);
+      }
       const imageExecution = workflowProfile && (workbenchKind === 'image-edit' || workbenchKind === 'image-generate')
         ? resolveImageExecution(workbenchKind, workflowProfile.graph, body) : undefined;
       const plan = { ...(imageExecution ? { imageExecution } : {}), project: body.project, scene: body.scene, shot: body.shot, catalog: { projectId, sceneId, shotId }, prompt: compiledPrompt, promptCompleteness, ...(promptInspection ? { promptInspection } : {}), width: body.width, height: body.height, length: planLength, seed: body.seed, ...(plannerReceipt ? { plannerDecision: plannerReceipt } : {}), directorFields: { ...promptFields, references }, ...(eventPlan ? { eventPlan, eventCausalityReview:reviewH3EventCausality(eventPlan) } : {}), references, workflowProfile };
       const planHash = createHash('sha256').update(canonicalJson(imageExecution ? JSON.parse(JSON.stringify(plan)) : plan)).digest('hex');
-      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, imageExecution ? { imageExecutionVersion: imageExecution.version, planIntegrityVersion: 1 } : {}, body.adapterId ?? 'llama.cpp', plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
+      const adapterId = body.adapterId ?? 'llama.cpp';
+      // New comfyui jobs always require receipt persistence; the client cannot weaken it.
+      const requiredCapabilities = { ...(imageExecution ? { imageExecutionVersion: imageExecution.version, planIntegrityVersion: 1 } : {}), ...(adapterId === 'comfyui' ? { receiptPersistenceVersion: 1 } : {}) };
+      const inserted = await c.query(`insert into jobs (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json,origin,director_created_catalog) values($1,$2,'awaiting_approval',$3,$4,$5,$6,$7,$8,$9,$10) returning id,state`, [randomUUID(), shotId, planHash, idem, requestHash, requiredCapabilities, adapterId, plan, body.origin ?? 'user', Boolean(trimmedKey && !body.shotId)]);
       const result = { jobId: inserted.rows[0].id, state: inserted.rows[0].state, planHash, replayed: false, ...(imageExecution ? { imageExecution } : {}) };
       await c.query('COMMIT');
       return { ...result, projectId, sceneId, shotId };
@@ -225,6 +240,8 @@ export class PgJobRepository {
 
   async create(body: { shotId: string; planHash: string; requestHash: string; idempotencyKey: string; requiredCapabilities?: Record<string, unknown>; adapterId?: string; plan?: Record<string, unknown> }) {
     const required = { ...body.requiredCapabilities };
+    // New comfyui jobs always require receipt persistence; override any client weakening attempt.
+    if (body.adapterId === 'comfyui') required.receiptPersistenceVersion = 1;
     if (body.adapterId === 'comfyui' && body.plan?.imageExecution !== undefined) required.imageExecutionVersion = 1;
     const inserted = await this.pool.query(`insert into jobs
       (id,shot_id,state,plan_hash,idempotency_key,request_hash,required_capabilities,adapter_id,plan_json)
