@@ -2,6 +2,7 @@
   "name": "qwendirector",
   "version": "0.0.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Локальная студия планирования и производства AI-видео — каркас",
   "workspaces": [
     "apps/*",
