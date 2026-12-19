@@ -911,7 +911,13 @@ async function onImportFile(event: Event): Promise<void> {
   if (!file) return;
   try {
     const result = parseAnimaticImport(await file.text(), TRACK_IDS, maxFrame.value);
-    if ('error' in result) { window.alert(`Импорт отклонён: ${result.error}`); return; }
+    if ('error' in result) {
+      const reason = result.error === 'ANIMATIC_IMPORT_PARSE' ? 'Файл не удалось разобрать как JSON.'
+        : result.error === 'ANIMATIC_IMPORT_VERSION' ? 'Эта версия черновика не поддерживается.'
+        : 'Проверьте формат файла, дорожки и ключевые кадры.';
+      window.alert(`Импорт отклонён. ${reason} Текущий черновик не изменён.`);
+      return;
+    }
     pushDraftHistory();
     draft.value = result.draft;
   } catch {

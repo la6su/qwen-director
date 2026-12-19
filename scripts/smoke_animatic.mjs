@@ -302,6 +302,9 @@ const storage = makeMemoryStorage();
 equal(loadAnimaticDraft(storage, key1, trackIds, 473), null, 'нет ключа — пустой черновик (null)');
 const draft = { version: ANIMATIC_DRAFT_VERSION, tracks: { car: [{ frame: 100, pose: { x: 1, y: 0, z: 2, yaw: 0.5 } }] }, hidden: ['prop'], updatedAt: '2026-12-16T00:00:00.000Z' };
 ok(saveAnimaticDraft(storage, key1, draft), 'сохранение в хранилище успешно');
+for (const unavailable of [null, undefined, { setItem() { throw new Error('quota'); } }]) {
+  equal(saveAnimaticDraft(unavailable, key1, draft), false, 'без записи нет подтверждения автосохранения');
+}
 equal(loadAnimaticDraft(storage, key1, trackIds, 473)?.tracks?.car?.[0]?.pose?.x, 1, 'черновик читается тем же ключом');
 storage.setItem(key1, '{"version":999,"tracks":{}}');
 equal(loadAnimaticDraft(storage, key1, trackIds, 473), null, 'чужая версия схемы — черновик игнорируется');
@@ -318,6 +321,18 @@ equal(parseAnimaticImport(JSON.stringify(exported), trackIds, 473)?.draft?.versi
 equal(parseAnimaticImport(JSON.stringify(emptyAnimaticDraft()), trackIds, 473)?.draft?.version, ANIMATIC_DRAFT_VERSION, 'голый черновик импортируется');
 equal(parseAnimaticImport('не json', trackIds, 473)?.error, 'ANIMATIC_IMPORT_PARSE', 'битый импорт — код ошибки');
 equal(parseAnimaticImport('{"version":7}', trackIds, 473)?.error, 'ANIMATIC_IMPORT_VERSION', 'чужая версия при импорте — код ошибки');
+const parseFile = (value) => parseAnimaticImport(JSON.stringify(value), trackIds, 473);
+equal(parseFile({ ...exported, draft }).draft, draft, 'импорт сохраняет ключи и скрытые дорожки');
+equal(parseFile({ ...exported, version: 7 }).error, 'ANIMATIC_IMPORT_VERSION', 'проверяется версия оболочки');
+for (const invalid of [
+  { version: ANIMATIC_DRAFT_VERSION }, { ...draft, schema: 'unrelated' },
+  { ...draft, tracks: [] }, { ...draft, tracks: { car: 'broken' } },
+  { ...draft, tracks: { ...draft.tracks, camera: [{ frame: 5, pose: {} }] } },
+  { ...draft, tracks: { car: [{ frame: null, pose: draft.tracks.car[0].pose }] } },
+  { ...draft, hidden: 'camera' }, { ...exported, draft: null },
+]) {
+  equal(parseFile(invalid).error, 'ANIMATIC_IMPORT_SHAPE', 'некорректный файл отклоняется целиком');
+}
 // Операции ключей: upsert заменяет ключ того же кадра, удаление — копия.
 let keys = [{ frame: 0, pose: { x: 0, y: 0, z: 0, yaw: 0 } }, { frame: 10, pose: { x: 1, y: 0, z: 1, yaw: 0 } }];
 keys = animaticUpsertKey(keys, 10, { x: 5, y: 2, z: -1, yaw: 1 });
