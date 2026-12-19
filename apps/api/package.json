@@ -2,6 +2,7 @@
   "name": "@qwendirector/api",
   "version": "0.0.0",
   "private": true,
+  "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "exports": { ".": "./src/http-contract.ts", "./repository": "./src/repository.ts", "./pg-repository": "./src/pg-repository.ts", "./pg-nodes": "./src/pg-nodes.ts", "./storage-factory": "./src/storage-factory.ts" },
   "scripts": { "start": "tsx src/index.ts" },
