@@ -10,6 +10,8 @@
   ],
   "scripts": {
     "dev:api": "QWEN_API_AUTOSTART=true QWEN_STORAGE=${QWEN_STORAGE:-postgres} DATABASE_URL=${DATABASE_URL:-postgresql:///qwendirector} tsx apps/api/src/index.ts",
+    "dev:memory": "QWEN_STORAGE=memory QWEN_API_HOST=127.0.0.1 QWEN_API_AUTOSTART=true tsx apps/api/src/index.ts",
+    "check:local": "bash scripts/check_local.sh",
     "dev:web": "npm --workspace apps/web run dev",
     "demo": "node scripts/dev_demo.mjs",
     "smoke:dev-demo": "node scripts/smoke_dev_demo.mjs",
