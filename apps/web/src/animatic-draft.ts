@@ -101,8 +101,9 @@ export function loadAnimaticDraft(storage: AnimaticDraftStorage | null | undefin
 
 /** Сохраняет черновик; ошибка хранилища не должна ронять экран. */
 export function saveAnimaticDraft(storage: AnimaticDraftStorage | null | undefined, key: string, draft: AnimaticDraftState): boolean {
+  if (!storage) return false;
   try {
-    storage?.setItem(key, JSON.stringify(draft));
+    storage.setItem(key, JSON.stringify(draft));
     return true;
   } catch {
     return false;
@@ -121,10 +122,19 @@ export function serializeAnimaticExport(draft: AnimaticDraftState, project: { id
   return JSON.stringify(payload, null, 2);
 }
 
-/**
- * Разбор импорта JSON: принимается полная схема или голый черновик
- * (совместимость с будущими версиями). Ошибка — строка с кодом.
- */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isImportedKey(key: unknown): boolean {
+  if (!isRecord(key) || !Number.isFinite(key.frame) || !isRecord(key.pose)) return false;
+  const pose = key.pose;
+  return ['x', 'y', 'z', 'yaw'].every(field => Number.isFinite(pose[field]))
+    && ['pitch', 'roll', 'fov'].every(field => !(field in pose) || Number.isFinite(pose[field]));
+}
+
+/** Импорт заменяет текущую работу. В отличие от восстановления из кэша
+ * здесь нельзя молча отбрасывать повреждённые дорожки. */
 export function parseAnimaticImport(text: string, trackIds: AnimaticTrackId[], maxFrame: number): { draft: AnimaticDraftState } | { error: string } {
   let parsed: unknown;
   try {
@@ -132,9 +142,21 @@ export function parseAnimaticImport(text: string, trackIds: AnimaticTrackId[], m
   } catch {
     return { error: 'ANIMATIC_IMPORT_PARSE' };
   }
-  if (!parsed || typeof parsed !== 'object') return { error: 'ANIMATIC_IMPORT_SHAPE' };
-  const source = parsed as Record<string, unknown>;
-  const candidate = source.schema === ANIMATIC_EXPORT_SCHEMA ? source.draft : source;
+  if (!isRecord(parsed)) return { error: 'ANIMATIC_IMPORT_SHAPE' };
+  const wrapped = 'schema' in parsed;
+  if (wrapped && parsed.schema !== ANIMATIC_EXPORT_SCHEMA) return { error: 'ANIMATIC_IMPORT_SHAPE' };
+  if (parsed.version !== ANIMATIC_DRAFT_VERSION) return { error: 'ANIMATIC_IMPORT_VERSION' };
+  const candidate = wrapped ? parsed.draft : parsed;
+  if (!isRecord(candidate)) return { error: 'ANIMATIC_IMPORT_SHAPE' };
+  if (candidate.version !== ANIMATIC_DRAFT_VERSION) return { error: 'ANIMATIC_IMPORT_VERSION' };
+  const validTracks = new Set<string>(trackIds);
+  if (!isRecord(candidate.tracks) || !Array.isArray(candidate.hidden)
+    || !candidate.hidden.every(id => validTracks.has(id))) return { error: 'ANIMATIC_IMPORT_SHAPE' };
+  for (const [id, keys] of Object.entries(candidate.tracks)) {
+    if (!validTracks.has(id) || !Array.isArray(keys) || !keys.every(isImportedKey)) {
+      return { error: 'ANIMATIC_IMPORT_SHAPE' };
+    }
+  }
   const draft = normalizeAnimaticDraft(candidate, trackIds, maxFrame);
   if (!draft) return { error: 'ANIMATIC_IMPORT_VERSION' };
   return { draft };
