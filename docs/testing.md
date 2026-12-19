@@ -1,5 +1,24 @@
 # Тесты
 
+## Локальная проверка без PostgreSQL и моделей
+
+После `npm ci` запустите `npm run check:local`. Нужны `ffmpeg` и `ffprobe`
+в PATH и возможность слушать порты на 127.0.0.1. Скрипт проверяет типы,
+сборку, демо, аниматик, экспорт MP4, очередь в памяти и графы с заглушками.
+Он печатает код выхода каждого шага и возвращает ненулевой код при ошибках.
+Эту же команду использует GitHub Actions в `check-local.yml`.
+
+Для ручной проверки интерфейса запустите `npm run demo` и откройте
+[аниматик](http://127.0.0.1:5174/?project=demo-car-scene&view=animatic).
+Сервер демо поддерживает только чтение. Черновики сохраняются в браузере.
+
+Для проверки очереди отдельно запустите `npm run dev:memory`.
+Проверить API можно через [health](http://127.0.0.1:4310/health).
+Состояние очереди сбрасывается при остановке, загруженные файлы могут
+оставаться в `.data/assets`. Каталог проектов в этом режиме отвечает
+`501 PROJECT_STORAGE_UNAVAILABLE`. Для него нужен PostgreSQL.
+Оба сервера останавливаются сочетанием Ctrl+C в своих терминалах.
+
 ## Без БД и сети (по умолчанию)
 
 ```sh
@@ -16,7 +35,7 @@ Smoke-тесты по умолчанию работают на `QWEN_STORAGE=mem
 
 ```sh
 npm run smoke:executors
-npm run smoke:worker-e2e
+npm run smoke:memory-worker-e2e
 npm run smoke:animatic
 npm run smoke:animatic-export   # требует ffmpeg/ffprobe
 npm run smoke:solar-blocking
