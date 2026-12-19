@@ -205,6 +205,7 @@ async function runChecks() {
   {
     const { status, text } = await getText('/');
     record('GET / → HTML приложения + бейдж «Демо»', status === 200 && text.includes('id="app"') && text.includes('qwendirector-demo-badge'), `HTTP ${status}`);
+    record('Кодировка русской подписи демо объявлена в начале HTML', /<meta charset="utf-8">/i.test(text.slice(0, 1024)));
   }
   {
     const { status, text } = await getText('/?project=demo-car-scene&view=animatic');
