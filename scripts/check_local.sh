@@ -13,7 +13,7 @@ checks=(
   smoke:animatic smoke:animatic-export
   smoke:api smoke:memory-lifecycle smoke:memory-worker-e2e
   smoke:job-polling smoke:job-polling-race smoke:executors
-  smoke:workflow-import smoke:workflow-requirements
+  smoke:workflow-import smoke:qwen-four-references smoke:workflow-requirements
   smoke:steppe-profiles smoke:solar-blocking
 )
 failed=()

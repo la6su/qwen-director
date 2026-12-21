@@ -44,6 +44,7 @@
     "smoke:asset-workbench": "node scripts/smoke_asset_workbench.mjs",
     "smoke:workflow-wizard": "node scripts/smoke_workflow_wizard.mjs",
     "smoke:workflow-import": "node --import tsx scripts/smoke_workflow_import.mjs",
+    "smoke:qwen-four-references": "node --import tsx scripts/smoke_qwen_four_references.mjs",
     "smoke:workflow-conversion-api": "node --import tsx scripts/smoke_workflow_conversion_api.mjs",
     "smoke:planner-api": "node --import tsx scripts/smoke_planner_api.mjs",
     "smoke:h3-preflight": "node --import tsx scripts/smoke_h3_preflight.mjs",

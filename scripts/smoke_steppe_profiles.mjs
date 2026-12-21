@@ -318,7 +318,7 @@ console.log('steppe profiles smoke: применение по всем реал�
     }
   }
   // Точные counts по текущему набору реальных графов.
-  assert.deepEqual(counts, { ready: 12, 'already-included': 1, unsupported: 3 }, `counts ${JSON.stringify(counts)}`);
+  assert.deepEqual(counts, { ready: 13, 'already-included': 1, unsupported: 3 }, `counts ${JSON.stringify(counts)}`);
   // Legacy-обходные пути (UltimateUpscale/DLSS/4k) не модифицируются.
   for (const legacy of [
     'h3_pika_flex_refmod_portrait_4k_latent_refine_v1.api.json',
@@ -334,12 +334,15 @@ console.log('steppe profiles smoke: применение по всем реал�
     ok('реальный Pika Flex: аудио-ветка и CreateVideo.audio без изменений');
   }
   // Реальный Qwen Image 2.1 image-edit: базовый VAEEncode остаётся нетронутым.
-  {
-    const raw = await loadWorkflow('qwen_image21_photo_base_v3.api.json');
+  for (const qwenFile of [
+    'qwen_image21_photo_base_v3.api.json',
+    'qwen_image21_four_references.api.json',
+  ]) {
+    const raw = await loadWorkflow(qwenFile);
     const result = applySteppeUpscaleToGraph(raw);
     assert.deepEqual(result.graph['459:501'], raw['459:501'], 'базовый VAEEncode (LoadImage → KSampler) остаётся');
     assert.deepEqual(result.graph['459:458'].inputs.latent_image, raw['459:458'].inputs.latent_image, 'KSampler.latent_image не тронут');
-    ok('реальный Qwen Image 2.1 image-edit: базовый VAEEncode сохранён');
+    ok(`реальный Qwen Image 2.1 image-edit (${qwenFile}): базовый VAEEncode сохранён`);
   }
   console.log(`  counts: готово ${counts.ready}, уже включён ${counts['already-included']}, отклонено ${counts.unsupported} (всего файлов ${workflowFiles.length})`);
 }
