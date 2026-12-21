@@ -7,7 +7,7 @@ Python используется только как тонкий мост (Story
 
 - `apps/api` (Fastify): каталог проектов/сцен/шотов, утверждения
   (approvals), transactional-очередь, планировщик, admin-gate
-  (роли/ACL, отдельная БД), маршруты моста раскадровки
+  (роли/ACL, отдельное подключение оператора), маршруты моста раскадровки
   (`/v1/storyboard/*`), экспорт аниматика.
 - `apps/worker`: исходящее соединение с API; регистрация узла,
   heartbeat, capability-aware claim, durable attempts с lease/fencing,
@@ -48,3 +48,12 @@ Python используется только как тонкий мост (Story
 Workflow-графы — JSON в формате ComfyUI API (`workflows/*.api.json`).
 Импорт, валидация по `/object_info`, привязка профилей и референсов —
 в `packages/workflow-adapters` и UI (WorkflowWizard).
+
+## Контракт адаптеров
+
+Жизненный цикл попытки, привязки, lease/fencing, сохранение ID внешнего
+запуска до poll при `receiptPersistenceVersion: 1`, неизвестный исход и
+сверка описаны в [workflow-adapter-contract.md](workflow-adapter-contract.md).
+
+Паузы приёма и выдачи независимы, каждая не затрагивает ранее выданные
+попытки.

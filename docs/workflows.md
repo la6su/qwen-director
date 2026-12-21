@@ -51,6 +51,27 @@ npm run models -- workflows/solar_blocking_h3_steppe.api.json
 официальных источников. Минимальный перечень по каждому графу —
 [docs/minimum-setup.md](minimum-setup.md).
 
+## Четыре референса Qwen Image 2.1
+
+- [workflows/qwen_image21_four_references.api.json](../workflows/qwen_image21_four_references.api.json) —
+  граф image-edit с четырьмя входами. Порядок ролей — базовая сцена,
+  форма, материал, свет.
+- Имена файлов в графе (`picture-1-base-scene.png` и далее) — заглушки.
+  На каждый вход нужен свой отдельный файл, привязка идёт по порядку.
+- Первый вход (базовая сцена) подаётся в сэмплер через VAEEncode.
+- Промпт берётся из задания, текст в графе — заглушка.
+- Состав моделей и файловых входов — `npm run models -- workflows/qwen_image21_four_references.api.json`.
+- Структура и порядок проверяются без рендера командой
+  `npm run smoke:qwen-four-references` (входит в `check:local`). Smoke
+  не доказывает качество генерации.
+
+## H3 refinement и видео-enhance
+
+- H3 latent refinement остаётся частью одной задачи, его узлы и модель
+  входят в фиксированный профиль графа (ADR-002).
+- `video-enhance` берёт ранее сохранённое видео как неизменяемый
+  референс и прогоняет постобработку отдельной задачей (ADR-003).
+
 ## Ограничения
 
 - Schema-префлет и mock E2E не доказывают приемку нового графа:

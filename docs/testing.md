@@ -41,7 +41,13 @@ npm run smoke:animatic-export   # требует ffmpeg/ffprobe
 npm run smoke:solar-blocking
 npm run smoke:steppe-profiles
 npm run smoke:storyboard-bridge # требует Python и QWEN_STORYBOARD_ROOT
+npm run smoke:qwen-four-references  # входит в check:local, четыре референса
 ```
+
+`npm run smoke:compare-image-mask` — отдельный smoke диагностики PNG вне
+маски, в `check:local` не входит. Требует Python 3 и ImageMagick (`magick`),
+создаёт синтетические PNG во временной директории без сети и пользовательских
+данных.
 
 Полный список — в `scripts` корневого `package.json`.
 
