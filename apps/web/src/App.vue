@@ -6,6 +6,8 @@ import type { ImageExecution } from '@qwendirector/workflow-adapters/image-execu
 import WorkflowWizard from './components/WorkflowWizard.vue';
 import SolarBlockingReferenceOverlay from './components/SolarBlockingReferenceOverlay.vue';
 import AnimaticView from './components/AnimaticView.vue';
+import StoryboardView from './components/StoryboardView.vue';
+import { parseStoryboardDeepLink } from './storyboard';
 import { solarVideoCandidates, solarImageCandidates, solarSelectionError, solarJobReferences, solarJobParameters, solarAssetFilename, SOLAR_BLOCKING_INPUT_CANVAS, SOLAR_BLOCKING_OUTPUT_CANVAS } from './solar-blocking';
 import AssetWorkbench from './components/AssetWorkbench.vue';
 import PlannerAssist from './components/PlannerAssist.vue';
@@ -61,6 +63,9 @@ const editorTab = ref<'brief' | 'direction' | 'generation'>('brief');
 const inspectorTab = ref<'references' | 'takes'>('references');
 // «Аниматик»: широкий экран поверх студии; закрытие возвращает студию.
 const animaticOpen = ref(false);
+// «Раскадровка»: полноэкранный редактор; view=storyboard deep link.
+const storyboardOpen = ref(false);
+const storyboardBoardId = ref('');
 const visibleProjects = computed(() => { const query = projectFilter.value.trim().toLowerCase(); if (!query) return projects.value; return projects.value.filter((item) => item.id === projectId.value || item.name.toLowerCase().includes(query)); });
 const selectedShotId = ref('');
 const selectedSceneId = ref('');
@@ -552,12 +557,24 @@ async function loadProjects() {
     const target = wanted && projects.value.some((item) => item.id === wanted) ? wanted : projects.value[0]?.id ?? '';
     if (target) { projectId.value = target; await loadTimeline(); }
   }
-  if (new URLSearchParams(window.location.search).get('view') === 'animatic' && projects.value.length && !animaticOpen.value) openAnimatic();
+  const search = window.location.search;
+  if (new URLSearchParams(search).get('view') === 'animatic' && projects.value.length && !animaticOpen.value) openAnimatic();
+  // ?view=storyboard[&project=<uuid>[&board=<32-hex>]] — проект уже выбран выше по id.
+  const storyboardLink = parseStoryboardDeepLink(search);
+  if (storyboardLink && projects.value.length && !storyboardOpen.value) {
+    storyboardBoardId.value = storyboardLink.board;
+    openStoryboard();
+  }
 }
 // «Аниматик»: открытие/закрытие и синхронизация deep link без перезагрузки.
 function syncAnimaticUrl() { try { const url = new URL(window.location.href); if (animaticOpen.value) { if (projectId.value) url.searchParams.set('project', projectId.value); url.searchParams.set('view', 'animatic'); } else url.searchParams.delete('view'); window.history.replaceState(null, '', url.toString()); } catch { /* URL остаётся без изменений */ } }
-function openAnimatic() { animaticOpen.value = true; syncAnimaticUrl(); }
+function openAnimatic() { animaticOpen.value = true; storyboardOpen.value = false; syncAnimaticUrl(); }
 function closeAnimatic() { animaticOpen.value = false; syncAnimaticUrl(); }
+// «Раскадровка»: открытие/закрытие и deep link ?view=storyboard&project&board.
+function syncStoryboardUrl() { try { const url = new URL(window.location.href); if (storyboardOpen.value) { if (projectId.value) url.searchParams.set('project', projectId.value); if (storyboardBoardId.value) url.searchParams.set('board', storyboardBoardId.value); url.searchParams.set('view', 'storyboard'); } else url.searchParams.delete('view'); window.history.replaceState(null, '', url.toString()); } catch { /* URL остаётся без изменений */ } }
+function openStoryboard() { storyboardOpen.value = true; animaticOpen.value = false; syncStoryboardUrl(); }
+function closeStoryboard() { storyboardOpen.value = false; syncStoryboardUrl(); }
+function onStoryboardBoardChange(boardId: string) { storyboardBoardId.value = boardId; syncStoryboardUrl(); }
 function openShotFromAnimatic(payload: { sceneId: string; shotId: string }) { const sceneItem = timeline.value.find((item: any) => item.sceneId === payload.sceneId); const shotItem = sceneItem?.shots?.find((item: any) => item.shotId === payload.shotId); closeAnimatic(); if (sceneItem && shotItem) selectShot(sceneItem, shotItem); }
 // «Передать в студию»: аниматик импортировал блокинг и первый кадр в Media Pool.
 // Выбираем шот, адаптер ComfyUI, вкладку «Генерация», активный профиль solar-blocking
@@ -874,6 +891,7 @@ async function watchJob() {
       <nav class="studio-header-actions" aria-label="Действия рабочего пространства">
         <button v-if="job" type="button" class="uk-button uk-button-text" @click="exportJobManifest(job.id)">Экспорт</button>
         <a href="#tools-offcanvas" uk-toggle class="uk-button uk-button-default">Инструменты</a>
+        <button type="button" class="uk-button uk-button-default animatic-open-button" @click="openStoryboard">Раскадровка</button>
         <button type="button" class="uk-button uk-button-default animatic-open-button" @click="openAnimatic">Аниматик</button>
         <a href="#job-offcanvas" uk-toggle class="uk-button uk-button-primary">Задачи <span v-if="activeJobsCount" class="uk-badge">{{ activeJobsCount }}</span></a>
         <a href="#settings-offcanvas" uk-toggle class="uk-button uk-button-default" aria-label="Открыть настройки">Настройки</a>
@@ -1089,6 +1107,7 @@ async function watchJob() {
       <section v-else class="takes-panel"><article v-if="resultExecutionEvidence" class="uk-card uk-card-secondary uk-card-body uk-margin-small-bottom"><div class="uk-flex uk-flex-between uk-flex-middle"><strong>Происхождение результата</strong><span class="uk-text-small uk-text-warning">Нужен просмотр</span></div><div class="uk-margin-small-top uk-text-small"><div v-if="resultExecutionEvidence.workflow?.profileId">Профиль: <code>{{ resultExecutionEvidence.workflow.profileId }}</code></div><div v-if="resultExecutionEvidence.workflow?.mode || resultExecutionEvidence.workflow?.workbenchKind">Режим: {{ resultExecutionEvidence.workflow.mode || resultExecutionEvidence.workflow.workbenchKind }}</div><div v-if="resultExecutionEvidence.workflow?.profileGraphHash">Профильный graph hash: <code>{{ resultExecutionEvidence.workflow.profileGraphHash.slice(0, 16) }}</code></div><div v-if="resultExecutionEvidence.workflow?.effectiveGraphHash">Отправленный graph hash: <code>{{ resultExecutionEvidence.workflow.effectiveGraphHash.slice(0, 16) }}</code></div><div v-if="resultExecutionEvidence.settings">Параметры: {{ resultExecutionEvidence.settings.width ?? '—' }}×{{ resultExecutionEvidence.settings.height ?? '—' }}<template v-if="resultExecutionEvidence.settings.frameCount"> · {{ resultExecutionEvidence.settings.frameCount }} кадров ({{ (resultExecutionEvidence.settings.frameCount / 24).toFixed(2) }} с)</template><template v-if="resultExecutionEvidence.settings.seed !== undefined"> · seed {{ resultExecutionEvidence.settings.seed }}</template></div><div v-if="resultExecutionEvidence.runtime?.comfyuiVersion || resultExecutionEvidence.runtime?.pytorchVersion">Runtime: ComfyUI {{ resultExecutionEvidence.runtime.comfyuiVersion || '—' }}<template v-if="resultExecutionEvidence.runtime.pytorchVersion"> · PyTorch {{ resultExecutionEvidence.runtime.pytorchVersion }}</template></div><div v-for="device in executionEvidenceMemoryDevices" :key="device.name">VRAM наблюдение · {{ device.name }}: минимум свободно {{ (device.minimumObservedFreeBytes / 1024 ** 3).toFixed(1) }} / {{ (device.vramTotalBytes / 1024 ** 3).toFixed(1) }} GiB</div></div><p class="uk-text-small uk-text-muted uk-margin-small-top uk-margin-remove-bottom">Техническое происхождение, не оценка качества. VRAM — наблюдение за устройством и другими процессами за время job, не peak конкретного workflow. Перед выбором дубля проверьте изображение и звук.</p></article><div v-if="resultPayload?.assets?.length"><div class="take-toolbar"><p>Просмотрите варианты и выберите финальный дубль.</p><div><button type="button" class="take-nav" :disabled="resultAssets.length < 2" @click="previewTakeAt(-1)" aria-label="Предыдущий дубль">←</button><span>{{ activeTakeIndex >= 0 ? activeTakeIndex + 1 : '—' }} / {{ resultAssets.length }}</span><button type="button" class="take-nav" :disabled="resultAssets.length < 2" @click="previewTakeAt(1)" aria-label="Следующий дубль">→</button></div></div><div v-for="(asset, index) in resultAssets" :key="asset.id" class="take-row" :class="{ 'is-previewed': activeTakeIndex === index, 'is-final': resultPayload.selected_asset_version_id === asset.id }"><button type="button" class="take-name" @click="previewAssetVersion(asset)"><span class="take-number">{{ String(index + 1).padStart(2, '0') }}</span><span>{{ asset.logicalName }}</span></button><button v-if="asset.selectable" type="button" class="uk-button uk-button-default" @click="selectFinalTake(resultPayload.job_id, asset.id)">{{ resultPayload.selected_asset_version_id === asset.id ? 'Финальный' : 'Выбрать' }}</button></div></div><div v-else class="empty-media"><strong>Здесь появятся дубли</strong><p>Откройте результат задачи из очереди, чтобы просмотреть и утвердить финальный вариант.</p></div></section>
     </aside>
     <AnimaticView v-if="animaticOpen" :project-id="projectId" :project-name="selectedProjectName" :scenes="timeline" :selected-shot-id="selectedShotId" :comfy-label="comfyStatus.label" :comfy-cls="comfyStatus.cls" :queue-count="projectActiveJobsCount" :fetch-impl="apiFetch" @close="closeAnimatic" @open-shot="openShotFromAnimatic" @solar-handoff="handleSolarHandoff" />
+    <StoryboardView v-if="storyboardOpen" :project-id="projectId" :initial-board-id="storyboardBoardId" :fetch-impl="apiFetch" @close="closeStoryboard" @board-change="onStoryboardBoardChange" />
   </main>
 </template>
 

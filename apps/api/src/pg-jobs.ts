@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { compileDirectorPrompt, compileH3BasePrompt, compileH3Fl2VAPrompt, compileH3Ref2VAPrompt, compileQwenImageEditPrompt, compileSolarBlockingPrompt, getDirectorPromptCompleteness, inspectH3Prompt, inspectSolarBlockingPrompt, type DirectorPromptFields, type H3PromptMode } from '@qwendirector/contracts/prompt';
 import { createH3WorkflowProfile, createH3RefModWorkflowProfile, deriveModelStack } from '@qwendirector/workflow-adapters/h3-profile';
+import { composeStoryboardH3Prompt } from '@qwendirector/workflow-adapters/storyboard-graph';
 import { prepareWorkbenchGraph, validateWorkbenchGraph, SOLAR_BLOCKING_CANVAS } from '@qwendirector/workflow-adapters/workbench-catalog';
 import { validateSolarBlockingParameters, validateSolarBlockingReferences } from './solar-blocking.js';
 import { resolveImageExecution } from '@qwendirector/workflow-adapters/image-execution';
@@ -16,6 +17,29 @@ export function canonicalJson(value: unknown): string {
   return `{${Object.keys(record).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
 }
 
+/** Специальные поля задачи из раскадровки (точный промпт доски). */
+export type StoryboardJobPrompt = {
+  boardId: string;
+  shotKey: string;
+  basis: string;
+  revision: number | null;
+  sections: Record<string, string>;
+};
+
+/** Узкая валидация storyboard-пути; общие контракты не затрагивает. */
+export function validateStoryboardJobPrompt(body: { storyboard?: StoryboardJobPrompt; length?: number; width?: number; height?: number; workflowReferenceBindings?: { workbenchKind?: string } }): void {
+  const sb = body.storyboard;
+  if (!sb || typeof sb !== 'object') throw new Error('INVALID_STORYBOARD_PROMPT');
+  if (typeof sb.boardId !== 'string' || !/^[0-9a-f]{32}$/.test(sb.boardId)) throw new Error('INVALID_STORYBOARD_BOARD');
+  if (typeof sb.shotKey !== 'string' || !/^SH[0-9]{3}$/.test(sb.shotKey)) throw new Error('INVALID_STORYBOARD_SHOT');
+  if (typeof sb.basis !== 'string' || !/^[0-9a-f]{64}$/.test(sb.basis)) throw new Error('INVALID_STORYBOARD_BASIS');
+  if (!sb.sections || typeof sb.sections !== 'object' || Array.isArray(sb.sections)) throw new Error('INVALID_STORYBOARD_PROMPT');
+  if (body.workflowReferenceBindings?.workbenchKind) throw new Error('INVALID_STORYBOARD_WORKBENCH');
+  if (!Number.isInteger(body.length) || (body.length as number) < 5 || ((body.length as number) - 5) % 17 !== 0) throw new Error('INVALID_STORYBOARD_LENGTH');
+  const width = body.width as number; const height = body.height as number;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width % 32 || height % 32 || width < 32 || height < 32 || width > 4096 || height > 4096) throw new Error('INVALID_STORYBOARD_CANVAS');
+}
+
 export class PgJobRepository {
   constructor(private readonly pool: Pool) {}
   async get(id: string) {
@@ -28,11 +52,12 @@ export class PgJobRepository {
     return r.rows[0] ?? null;
   }
 
-  async createDirector(body: { project: string; scene: string; shot: string; projectId?: string; sceneId?: string; shotId?: string; idempotencyKey?: string } & DirectorPromptFields & { eventPlan?: H3EventPlan | null; plannerDecision?: { decisionHash: string; sessionId: string; continuityAudit: PlannerContinuityAudit; continuityContext?: PlannerContinuityContext; continuityContextHash?: string; provenance: { source: 'local-planner'|'llama.cpp'; model?: string; toolsUsed?: string[]; createdAt: string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?:'refmod-i2v'|'fl2va-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: string; outputBindings?: Record<string,string> }; references?: Array<{assetVersionId:string;filename:string;type?:'image'|'audio'|'video';role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video'}>; width?: number; height?: number; length?: number; seed?: number; origin?: 'user'|'lab'|'system' }) {
+  async createDirector(body: { project: string; scene: string; shot: string; projectId?: string; sceneId?: string; shotId?: string; idempotencyKey?: string } & DirectorPromptFields & { eventPlan?: H3EventPlan | null; plannerDecision?: { decisionHash: string; sessionId: string; continuityAudit: PlannerContinuityAudit; continuityContext?: PlannerContinuityContext; continuityContextHash?: string; provenance: { source: 'local-planner'|'llama.cpp'; model?: string; toolsUsed?: string[]; createdAt: string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?:'refmod-i2v'|'fl2va-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: string; outputBindings?: Record<string,string> }; references?: Array<{assetVersionId:string;filename:string;type?:'image'|'audio'|'video';role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video'}>; width?: number; height?: number; length?: number; seed?: number; origin?: 'user'|'lab'|'system'; storyboard?: StoryboardJobPrompt }) {
     const c = await this.pool.connect();
     try {
       await c.query('BEGIN');
 
+      if (body.storyboard) validateStoryboardJobPrompt(body);
       if ((body.projectId || body.sceneId || body.shotId) && !(body.projectId && body.sceneId && body.shotId)) throw new Error('INCOMPLETE_CATALOG_REFERENCE');
       const requestHash = createHash('sha256').update(canonicalJson(body)).digest('hex');
       const trimmedKey = body.idempotencyKey?.trim();
@@ -115,14 +140,23 @@ export class PgJobRepository {
       // Persist the latest director form as the shot's immutable-by-revision prompt
       // before creating the execution plan. This keeps catalog/timeline state in
       // sync with the approved job while preserving prompt revision history.
-      await c.query(`update shots
-        set director_prompt=$2, prompt_revision=prompt_revision+1, plan_revision=plan_revision+1
-        where id=$1`, [shotId, {
-          prompt: body.prompt ?? '', camera: body.camera ?? '', action: body.action ?? '',
-          composition: body.composition ?? '', lighting: body.lighting ?? '',
-          sound: body.sound ?? '', music: body.music ?? '', transition: body.transition ?? '',
-          ...(body.eventPlan ? { eventPlan: normalizeH3EventPlan(body.eventPlan) } : {}),
-        }]);
+      // Путь раскадровки: точный промпт живёт на доске и в плане задачи,
+      // поэтому режиссёрская форма каталога у такой задачи пустая. Пустую
+      // форму НЕ записываем: она стёрла бы director_prompt существующего
+      // шота и накрутила бы его ревизии без всякого нового промпта.
+      // Есть содержимое (или задача не из раскадровки) — пишем как раньше.
+      const directorForm = {
+        prompt: body.prompt ?? '', camera: body.camera ?? '', action: body.action ?? '',
+        composition: body.composition ?? '', lighting: body.lighting ?? '',
+        sound: body.sound ?? '', music: body.music ?? '', transition: body.transition ?? '',
+        ...(body.eventPlan ? { eventPlan: normalizeH3EventPlan(body.eventPlan) } : {}),
+      };
+      const hasDirectorFormContent = Object.values(directorForm).some((value) => (typeof value === 'string' ? value.trim().length > 0 : Boolean(value)));
+      if (!body.storyboard || hasDirectorFormContent) {
+        await c.query(`update shots
+          set director_prompt=$2, prompt_revision=prompt_revision+1, plan_revision=plan_revision+1
+          where id=$1`, [shotId, directorForm]);
+      }
       let workflowProfile;
       if ((body.adapterId ?? 'llama.cpp') === 'comfyui') {
         let source = body.workflow;
@@ -198,7 +232,12 @@ export class PgJobRepository {
       if (eventPlan && !h3PromptMode) throw new Error('H3_EVENT_PLAN_REQUIRES_H3_WORKFLOW');
       const { eventPlan: _eventPlanInput, ...basePromptFields } = body;
       const promptFields: DirectorPromptFields = { ...basePromptFields, ...(eventPlan ? { eventPlan } : {}) };
-      const compiledPrompt = workbenchKind
+      // Путь раскадровки — точный шестисекционный промпт доски
+      // (маркеры нормализованы, общие секции НЕ вставляются повторно).
+      // inspectH3Prompt ниже выполняется для всех h3-режимов без обходов.
+      const compiledPrompt = body.storyboard
+        ? composeStoryboardH3Prompt(body.storyboard.sections)
+        : workbenchKind
         ? workbenchKind === 'image-edit' ? compileQwenImageEditPrompt(promptFields, references)
           : workbenchKind === 'solar-blocking' ? compileSolarBlockingPrompt(promptFields, references, SOLAR_BLOCKING_CANVAS.length)
           : compileDirectorPrompt(promptFields)

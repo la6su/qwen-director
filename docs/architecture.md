@@ -8,7 +8,9 @@ Python используется только как тонкий мост (Story
 - `apps/api` (Fastify): каталог проектов/сцен/шотов, утверждения
   (approvals), transactional-очередь, планировщик, admin-gate
   (роли/ACL, отдельное подключение оператора), маршруты моста раскадровки
-  (`/v1/storyboard/*`), экспорт аниматика.
+  (`/v1/storyboard/*`), подготовка планов/серии раскадровки в очередь
+  Director (`.../prepare`) и импорт готовых тейков (`.../import-take`),
+  экспорт аниматика.
 - `apps/worker`: исходящее соединение с API; регистрация узла,
   heartbeat, capability-aware claim, durable attempts с lease/fencing,
   исполнение через адаптеры; результат — в CAS. Worker не пишет в БД
@@ -22,9 +24,10 @@ Python используется только как тонкий мост (Story
 - `packages/contracts` — версионированные DTO и схемы валидации.
 - `packages/workflow-adapters` — mock-исполнитель (по умолчанию),
   ComfyUI-адаптер, H3-профили, Solar-блокинг, Steppe-upscale,
-  каталог workbench-графов.
+  каталог workbench-графов, контракты графа раскадровки H3 Ref2AV
+  (`storyboard-graph` / `storyboard-graph-build`).
 - `packages/storage` — локальное content-addressed хранилище (CAS),
-  SQL-миграции (001–030).
+  SQL-миграции (001–031).
 - `packages/config` — проверка конфигурации.
 
 ## Поток задачи
@@ -48,6 +51,31 @@ Python используется только как тонкий мост (Story
 Workflow-графы — JSON в формате ComfyUI API (`workflows/*.api.json`).
 Импорт, валидация по `/object_info`, привязка профилей и референсов —
 в `packages/workflow-adapters` и UI (WorkflowWizard).
+
+## Раскадровка → очередь Director
+
+Доска раскадровки (`/v1/storyboard/*`, мост `scripts/storyboard_bridge.py`
+к внешнему Storyboard Agent) и очередь задач — разные сущности:
+утверждение доски не утверждает задачу.
+
+- `POST /v1/storyboard/boards/:boardId/prepare` явно готовит план/серию:
+  задачи создаются только в `awaiting_approval` через штатную очередь
+  (`/v1/director/jobs`), только для реально готовых планов (актуальный
+  `prompt.basis`, 1..9 референсов), повтор идемпотентен по digest;
+  автоматического approve и прямых отправок в ComfyUI нет.
+- `POST .../shots/:shotKey/import-take` — готовый ролик проекта как
+  текущий тейк доски: принимается только `assetVersionId` каталога
+  (принадлежность проекту, тип `video/*` и CAS-хеш проверяет сервер),
+  размеры/длительность — локальный ffprobe без сети.
+- Продолжение `previous_shot` включается только `QWEN_STORYBOARD_MOTION=1`
+  в окружении API; без готового текущего тейка предыдущего плана серия
+  честно ждёт (`waiting-previous`). Проводка хвоста — через ноды
+  MotionContext установленного расширения ComfyUI (см.
+  `docs/storyboard-agent.md` и `scripts/storyboard_motion_nodes.py`).
+- Граф задачи строится `buildStoryboardH3Ref2AVGraph` под число
+  референсов и длительность и проходит штатный H3-контур валидации;
+  узкий валидатор цепочки MotionContext не ослабляет общие проверки
+  слотов референсов.
 
 ## Контракт адаптеров
 

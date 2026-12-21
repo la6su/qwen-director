@@ -317,8 +317,9 @@ console.log('steppe profiles smoke: применение по всем реал�
       console.log(`  ok — ${file}: отклонён (${detection.detail})`);
     }
   }
-  // Точные counts по текущему набору реальных графов.
-  assert.deepEqual(counts, { ready: 13, 'already-included': 1, unsupported: 3 }, `counts ${JSON.stringify(counts)}`);
+  // Точные counts по текущему набору реальных графов (18 файлов: плюс
+  // образец раскадровки storyboard_pika_steppe.api.json — уже с Steppe).
+  assert.deepEqual(counts, { ready: 13, 'already-included': 2, unsupported: 3 }, `counts ${JSON.stringify(counts)}`);
   // Legacy-обходные пути (UltimateUpscale/DLSS/4k) не модифицируются.
   for (const legacy of [
     'h3_pika_flex_refmod_portrait_4k_latent_refine_v1.api.json',

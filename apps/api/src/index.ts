@@ -17,6 +17,7 @@ import { convertComfyUiWorkflowToApi } from '@qwendirector/workflow-adapters/wor
 import { validateComfyApiWorkflowSchema } from '@qwendirector/workflow-adapters/comfy-schema';
 import { registerAnimaticExportRoute } from './animatic-export.js';
 import { registerStoryboardRoutes } from './storyboard-routes.js';
+import { directorJobErrorStatus } from './director-job-errors.js';
 
 type State = 'awaiting_approval' | 'queued' | 'leased' | 'running' | 'reconciling' | 'succeeded' | 'failed' | 'cancelled';
 type Job = { id: string; shotId: string; planHash: string; requestHash: string; state: State; createdAt: string; adapterId?: string; plan?: Record<string, unknown> };
@@ -296,9 +297,9 @@ app.post<{ Body: { logicalName: string; sha256: string; mimeType: string; actor:
   }
 });
 app.post<{ Body: { logicalName:string; sha256:string; mimeType:string; contentBase64:string; actor:string; assetKind?:string; tags?:string[]; derivedFromAssetVersionIds?:string[] } }>('/v1/assets/import', async (request, reply) => { if (!('importAsset' in attempts)) return reply.code(501).send({code:'ASSET_STORAGE_UNAVAILABLE'}); try { const b=request.body; const bytes=Buffer.from(b.contentBase64 ?? '', 'base64'); const maxBytes=Number(process.env.QWEN_MAX_IMPORT_BYTES ?? 104857600); if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || bytes.length > maxBytes) throw new Error('ASSET_IMPORT_TOO_LARGE'); if (!b.logicalName || !b.sha256 || !b.mimeType || !b.actor || !bytes.length) throw new Error('INVALID_ASSET_IMPORT'); return reply.code(201).send(await (attempts as any).importAsset(b.logicalName,bytes,b.sha256,b.mimeType,b.actor,assetStorage,b.assetKind,b.tags,b.derivedFromAssetVersionIds)); } catch(e) { const code=(e as Error).message; return reply.code(code==='INVALID_ASSET_IMPORT'||code==='INVALID_ASSET_METADATA'||code==='LINEAGE_PARENT_NOT_FOUND'||code==='ASSET_IMPORT_TOO_LARGE'||code==='SHA256_MISMATCH'?400:500).send({code}); } });
-app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; idempotencyKey?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number } }>('/v1/director/jobs', async (request, reply) => {
+app.post<{ Body: { project: string; scene: string; shot: string; projectId?:string; sceneId?:string; shotId?:string; idempotencyKey?:string; prompt?: string; camera?: string; action?: string; composition?: string; lighting?: string; sound?: string; music?: string; transition?: string; eventPlan?:import('@qwendirector/contracts/h3-event-plan').H3EventPlan|null; plannerDecision?: { decisionHash:string; sessionId:string; continuityAudit:import('@qwendirector/contracts/planner').PlannerContinuityAudit; continuityContext?:import('@qwendirector/contracts/planner').PlannerContinuityContext; continuityContextHash?:string; provenance:{ source:'local-planner'|'llama.cpp'; model?:string; toolsUsed?:string[]; createdAt:string } }; adapterId?: string; workflow?: Record<string, any>; workflowProfileId?: string; workflowProfileName?: string; workflowReferenceBindings?: { mode?: 'fl2va-i2v'|'refmod-i2v'; imageNodeIds?: string[]; audioNodeIds?: string[]; videoNodeIds?: string[]; workbenchKind?: WorkbenchKind; outputBindings?: Record<string,string> }; references?: Array<{ assetVersionId:string; filename:string; type?:'image'|'audio'|'video'; role?:'picture'|'actor'|'set'|'prop'|'layout'|'first-frame'|'last-frame'|'audio'|'video' }>; width?: number; height?: number; length?: number; seed?: number; storyboard?: { boardId: string; shotKey: string; basis: string; revision: number | null; sections: Record<string, string> } } }>('/v1/director/jobs', async (request, reply) => {
   const body = request.body;
-  if (!body?.project?.trim() || !body.scene?.trim() || !body.shot?.trim() || ![body.prompt,body.camera,body.action,body.composition,body.lighting,body.sound,body.transition].some((value) => value?.trim())) return reply.code(400).send({ code: 'INVALID_INPUT' });
+  if (!body?.project?.trim() || !body.scene?.trim() || !body.shot?.trim() || (!body.storyboard && ![body.prompt,body.camera,body.action,body.composition,body.lighting,body.sound,body.transition].some((value) => value?.trim()))) return reply.code(400).send({ code: 'INVALID_INPUT' });
   // In-memory storage cannot verify ComfyUI inventory proof: refuse comfy jobs
   // on the Director path to avoid unsafe claims without PostgreSQL.
   if (!('jobs' in attempts) && (body.adapterId ?? 'llama.cpp') === 'comfyui') return reply.code(501).send({ code: 'COMFY_STORAGE_REQUIRED' });
@@ -311,7 +312,7 @@ app.post<{ Body: { project: string; scene: string; shot: string; projectId?:stri
     const derivedKey = `ui:${createHash('sha256').update(canonicalJson(body)).digest('hex')}`;
     normalizedBody = { ...body, idempotencyKey: derivedKey };
   }
-  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const err = error as Error & {code?:string}; if (err.code === 'QD003') return reply.code(503).send({ code: 'INTAKE_GATE_PAUSED' }); if (err.code === 'QD004') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' }); const code = err.message; return reply.code(code === 'JOB_QUOTA_EXCEEDED' ? 429 : code === 'CATALOG_REFERENCE_NOT_FOUND' ? 404 : code === 'IDEMPOTENCY_CONFLICT' || code === 'PLANNER_CONTEXT_STALE' ? 409 : code === 'INVALID_WORKFLOW_PLAN' || code === 'EMPTY_DIRECTOR_PROMPT' || code === 'PLANNER_CONTEXT_HASH_REQUIRED' || code === 'PLANNER_CONTEXT_HASH_INVALID' || code === 'INVALID_PLANNER_DECISION_RECEIPT' || code.startsWith('PLANNER_DECISION_') || code.startsWith('PLANNER_AUDIT_') || code === 'WORKFLOW_PROFILE_NOT_ACTIVE' || code === 'REFERENCE_ASSET_NOT_FOUND' || code === 'REFERENCE_MIME_MISMATCH' || code === 'INVALID_REFERENCE_PLAN' || code === 'INVALID_REFERENCE_ROLE' || code === 'INCOMPLETE_CATALOG_REFERENCE' || code === 'WORKBENCH_REFERENCE_MEDIA_UNSUPPORTED' || code === 'WORKBENCH_IMAGE_REFERENCES_REQUIRED' || code === 'WORKBENCH_IMAGE_REFERENCE_COUNT_MISMATCH' || code.startsWith('WORKBENCH_IMAGE_BINDINGS_') || code.startsWith('H3_REFMOD_REFERENCE_MEDIA_') || code.startsWith('IMAGE_EXECUTION_') || code === 'IMAGE_EDIT_BOUNDARY_INVALID' || code === 'IMAGE_GENERATE_BOUNDARY_INVALID' || code === 'IMAGE_EDIT_SAMPLER_MUST_USE_REFERENCE_LATENT' || code.startsWith('IMAGE_EDIT_REFERENCE_') || code.startsWith('H3_PROMPT_CONTRACT_') || code.startsWith('H3_EVENT_') || code.startsWith('H3_WORKFLOW_') || code.startsWith('H3_VEDA_') || code.startsWith('H3_I2VA_') || code.startsWith('H3_FL2VA_') || code.startsWith('UNSUPPORTED_VEDA_') || code.startsWith('INVALID_VEDA_') || code === 'INVALID_FL2VA_H3_LENGTH' || code === 'INVALID_H3_I2V_LENGTH' ? 400 : 500).send({ code }); } }
+  if ('jobs' in attempts) { try { const result = await (attempts as any).jobs.createDirector(normalizedBody); return reply.code(201).send({ ...result, project: body.project, scene: body.scene, shot: body.shot }); } catch (error) { const err = error as Error & {code?:string}; if (err.code === 'QD003') return reply.code(503).send({ code: 'INTAKE_GATE_PAUSED' }); if (err.code === 'QD004') return reply.code(503).send({ code: 'INTAKE_GATE_MISSING' }); const code = err.message; return reply.code(directorJobErrorStatus(code)).send({ code }); } }
   const trimmedKey = normalizedBody.idempotencyKey?.trim() || (body.shotId ? `director:${body.shotId}` : undefined);
   const inputShotId = body.shotId ?? null;
   const resolvedProjectId = body.projectId || randomUUID();
@@ -798,8 +799,34 @@ registerAnimaticExportRoute(app);
 // : /v1/storyboard/* — интеграция Storyboard Agent (мост
 // scripts/storyboard_bridge.py, данные вне Git). Авторизация — глобальный
 // Bearer-препроцессор; БД не используется, кроме проверки projectId.
+// Адаптер реальной очереди Director (подготовка планов/серии, импорт готовых
+// тейков). Без PostgreSQL-хранилища адаптера нет — маршруты честно отвечают
+// 503 STORYBOARD_DIRECTOR_UNAVAILABLE.
+const storyboardDirector = ('jobs' in attempts && 'createScene' in attempts && 'createShot' in attempts && 'importAsset' in attempts && 'getAsset' in attempts && 'listAssets' in attempts) ? {
+  getProject: async (projectId: string) => (attempts as any).getProject(projectId),
+  createScene: async (projectId: string, title: string) => (attempts as any).createScene(projectId, title),
+  createShot: async (sceneId: string, title: string, durationSeconds?: number) => (attempts as any).createShot(sceneId, title, durationSeconds),
+  importAsset: async (logicalName: string, bytes: Buffer, sha256: string, mimeType: string, actor: string) => (attempts as any).importAsset(logicalName, bytes, sha256, mimeType, actor, assetStorage),
+  attachProjectAsset: ('attachProjectAsset' in attempts) ? async (projectId: string, assetVersionId: string, role: string, logicalName: string, actor: string) => (attempts as any).attachProjectAsset(projectId, assetVersionId, role, logicalName, actor) : undefined,
+  createDirectorJob: async (body: Record<string, unknown>) => (attempts as any).jobs.createDirector(body),
+  getJob: async (jobId: string) => (attempts as any).jobs.get(jobId),
+  getAsset: async (assetVersionId: string) => (attempts as any).getAsset(assetVersionId),
+  listAssets: async (projectId: string) => (attempts as any).listAssets(projectId),
+  readAssetBytes: async (storageKey: string, maxBytes: number) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const stream = await assetStorage.openRead(storageKey) as AsyncIterable<Uint8Array>;
+    for await (const chunk of stream) {
+      total += chunk.byteLength;
+      if (total > maxBytes) throw new Error('ASSET_TOO_LARGE');
+      chunks.push(Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  },
+} : undefined;
 registerStoryboardRoutes(app, {
   getProject: ('getProject' in attempts) ? async (projectId: string) => (attempts as any).getProject(projectId) : undefined,
+  director: storyboardDirector,
 });
 if (process.env.QWEN_API_AUTOSTART === 'true') {
   const host = process.env.QWEN_API_HOST ?? '127.0.0.1';
