@@ -72,6 +72,203 @@
 Без `externalRunId` сверяйте внешние факты вручную. Слепой повтор запрещён.
 Решение — через POST `/v1/attempts/:attemptId/reconcile`.
 
+Гейт claim и гейт приёма независимы: claim-гейт останавливает выдачу новых
+попыток (проверка на INSERT в attempts), intake-гейт — приём новой работы
+(INSERT в jobs/approvals и постановку в очередь). Раньше выданные попытки
+(leased/running) не прерываются: гейт проверяется только на INSERT, а
+heartbeat/fail/commit/reconcile идут по старому пути.
+
+Переключение гейтов защищено разделением ролей: миграция
+`031_gate_security_definer.sql` переводит триггерные функции в
+SECURITY DEFINER с фиксированным `search_path=pg_catalog, pg_temp` и
+закрывает их прямой вызов; владельцем gate-объектов служит отдельная
+NOLOGIN-роль, а у рантайм-роли нет прав на gate-объекты — менять состояние
+гейта напрямую она не может. Роль не создаётся миграцией: подготовка
+описана ниже.
+
+## Подготовка ролей БД для gate
+
+Миграция 031 изменяет только атрибуты gate-функций внутри своей БД и не
+создаёт кластерные роли. Роли PostgreSQL общекластерные, поэтому их
+создание и передачу владения выполняют явно: для рабочей БД — эта
+процедура (без автоматических скриптов), для изолированной тестовой БД
+`*_test` — `scripts/gate-roles-setup.mjs` (тестовый фикстур-инструмент;
+он детерминированно пересобирает гранты и не применим к рабочей БД).
+
+Порядок: backup → миграции (`npm run db:migrate`) → подготовка ролей →
+проверка аттестации. До завершения подготовки административные gate-
+операции API закрыты fail-closed (аттестация не проходит); рантайм-путь
+продолжает работать.
+
+Имена ролей — выбор развёртывания; ниже используется
+`qd_gate_owner` / `qd_runtime` / `qd_operator`. Процедуру выполняет
+администратор (суперпользователь либо владелец объектов).
+
+### 1. Проверка текущего состояния (только чтение)
+
+```sql
+select rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+       rolreplication, rolbypassrls
+  from pg_roles
+ where rolname in ('qd_gate_owner', 'qd_runtime', 'qd_operator');
+
+select c.relname, pg_get_userbyid(c.relowner) as owner
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+ where n.nspname = 'public'
+   and c.relname in ('director_claim_gate', 'director_intake_gate',
+                     'director_claim_gate_events', 'director_intake_gate_events');
+
+select p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner)
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public'
+   and p.proname in ('director_claim_gate_check', 'director_intake_gate_check');
+```
+
+Правила:
+
+- если NOLOGIN-роль-владелец уже существует — у неё не должно быть
+  опасных флагов (`rolcanlogin/rolsuper/rolcreatedb/rolcreaterole/
+  rolreplication/rolbypassrls`); при опасных флагах остановитесь и
+  разберитесь вручную — флаги автоматически не меняются;
+- если у `qd_runtime`/`qd_operator` уже есть права, выходящие за матрицу
+  шага 4, подготовка их автоматически не отзывает: аттестация и
+  `npm run gate:roles-preflight` (только чтение) обнаружат конфликт
+  fail-closed, а отзыв — явное решение оператора после проверки
+  последствий;
+- внешних ключей НА gate-таблицы быть не должно (проверка:
+  `select conname, conrelid::regclass from pg_constraint where contype='f'
+  and confrelid in ('public.director_claim_gate'::regclass,
+  'public.director_intake_gate'::regclass,
+  'public.director_claim_gate_events'::regclass,
+  'public.director_intake_gate_events'::regclass);` — ожидается 0 строк).
+
+### 2. Создание ролей (только отсутствующих)
+
+```sql
+create role qd_gate_owner with nologin nosuperuser nocreatedb nocreaterole
+  noreplication nobypassrls noinherit;
+create role qd_runtime with login nosuperuser nocreatedb nocreaterole
+  noreplication nobypassrls password '<секрет>';
+create role qd_operator with login nosuperuser nocreatedb nocreaterole
+  noreplication nobypassrls password '<секрет>';
+```
+
+Пароль задаётся только при создании роли; смена пароля существующей
+роли — отдельная явная операция. Существующие роли с опасными флагами
+не изменяются — сначала ручной разбор.
+
+### 3. Передача владения gate-объектами
+
+```sql
+alter table public.director_claim_gate owner to qd_gate_owner;
+alter table public.director_intake_gate owner to qd_gate_owner;
+alter table public.director_claim_gate_events owner to qd_gate_owner;
+alter table public.director_intake_gate_events owner to qd_gate_owner;
+alter function public.director_claim_gate_check() owner to qd_gate_owner;
+alter function public.director_intake_gate_check() owner to qd_gate_owner;
+```
+
+Индексы переходят вместе с таблицами; триггеры ссылаются на функции по
+OID и не затрагиваются; тела функций не меняются (хэши prosrc для
+аттестации остаются валидными).
+
+### 4. Гранты (матрица наименьших привилегий)
+
+```sql
+-- runtime: рабочие таблицы API; НОЛЬ прав на gate-объекты и schema_migrations
+grant usage on schema public to qd_runtime;
+grant select, insert, update on table
+  approvals, asset_versions, attempt_assets, attempt_manifests, attempts,
+  director_agent_sessions, job_selected_outputs, jobs, nodes, project_assets,
+  projects, scenes, shot_import_batches, shot_reference_assets, shots,
+  workflow_profile_revisions, workflow_profiles
+to qd_runtime;
+
+-- operator: ровно контракт аттестации
+grant usage on schema public to qd_operator;
+grant select on table director_claim_gate, director_intake_gate to qd_operator;
+grant update (paused) on table director_claim_gate, director_intake_gate
+  to qd_operator;
+grant select, insert on table director_claim_gate_events,
+  director_intake_gate_events to qd_operator;
+grant select on table jobs, attempts to qd_operator;
+```
+
+Гранты аддитивны: существующие гранты других ролей не затрагиваются.
+Рантайм не получает ни одного права на gate-таблицы, журналы и
+`schema_migrations` (даже точечный UPDATE(gate.paused) позволил бы
+менять состояние гейта в обход API).
+
+### 5. Проверка
+
+- запросы шага 1: `prosecdef=t`, `proconfig` ровно
+  `{search_path=pg_catalog, pg_temp}`, владелец — `qd_gate_owner`;
+  владельцы четырёх gate-таблиц — `qd_gate_owner`;
+- нулевые права рантайма на gate-объекты, например:
+  `select has_table_privilege('qd_runtime', 'public.director_claim_gate',
+  'SELECT');` — `f`;
+- `npm run gate:roles-preflight` (только чтение; требует
+  `QWEN_GATE_PREFLIGHT_DATABASE_URL` и имена ролей) — состояние
+  миграций, объектов, флагов и включений;
+- полная аттестация (`assertTriggerShape`, `assertRoleSeparation`,
+  `assertRuntimeCannotBypass`, `assertOperatorPrivileges`) — на
+  изолированной `*_test`-копии: `npm run smoke:gate-role-separation`
+  (трое изолированных ролей; рабочую БД не модифицирует).
+
+Ограничения разделения: суперпользовательский bypass (DISABLE TRIGGER,
+прямые DDL/ALTER OWNER) не предотвращается и не проверяется; откат
+миграции 031 не предусмотрен (конвенция: только вперёд).
+
+## Безопасное обновление
+
+Порядок обновления API/worker при живой очереди и генерации:
+
+1. Зафиксировать точный проверенный commit и зависимости API и worker,
+   состав изменённых и неотслеживаемых файлов на каждом хосте. Не
+   заменять рабочие копии и не выполнять pull/reset поверх локальных
+   изменений. Процесс, запущенный из директории репозитория, может
+   загрузить другую версию при рестарте — совпадение HEAD и
+   фактически работающего кода подтверждать отдельно.
+2. Определить все экземпляры API и worker, балансировщики и producers.
+   Проверить актуальное состояние очереди, активных attempts,
+   uploads/commits и внешних задач; отдельно разобрать
+   unknown/reconciling. Один пустой снимок не исключает новое задание
+   через мгновение.
+3. Остановить поступление новых заданий и выдачу новых попыток через
+   admin-gate (POST `intake-gate` и `claim-gate` с `paused=true`),
+   дождаться завершения активных попыток и повторно проверить
+   отсутствие новых claims. Незавершённые или неизвестные попытки не
+   считать завершёнными из-за тайм-аута. Остановку/изменение сервисов
+   и внешнего доступа выполнять только по отдельному подтверждению.
+4. Обновить все экземпляры API до одной проверенной версии, затем все
+   workers. Новый API создаёт задания с обязательной capability
+   `receiptPersistenceVersion=1`, поэтому без заранее проверенной паузы
+   producers старые и новые версии нельзя считать безопасно
+   раскатанными. Проверить, что старые workers не получают новые
+   защищённые задания; старые задания без требования остаются на
+   прежнем протоколе и не получают гарантию сохранения ID задним
+   числом.
+5. Учитывать, что graceful stop worker-а не является глобальным
+   барьером: `WorkerLoop.stop()` дожидается конца текущей итерации, но
+   в это время claim может быть выдан, а executor уже запущен.
+   `TimeoutStopUSec` супервизора (например, 90s у systemd-юнита) может
+   оставить worker-а работать после того, как менеджер счёл его
+   остановленным.
+6. Откат бинарников/версий не доказывает остановку внешнего backend:
+   откат не отменяет внешний запуск. Повторный submit после
+   неподтверждённого исхода запрещён — сверка по `externalRunId`
+   (см. «Неизвестный исход и сверка» в `docs/workflow-adapter-contract.md`).
+7. После проверок снять паузы (POST с `paused=false`) и повторно
+   сверить `GET /v1/admin/drain-snapshot`.
+
+Проверенные свойства протокола (изолированная PostgreSQL + mock
+backend): после потери подтверждения настоящий worker повторяет только
+запись ID и проверяет lease перед опросом; если receipt вернул 404 и
+unknown дошёл до нового API — попытка переходит в unknown, задание в
+reconciling, точный ID сохраняется. Тест двойного отказа выполняет
+глобальную `reconcileExpired` и требует полностью пустой изолированной
+тестовой БД без параллельных producers.
+
 ## Секреты
 
 - Ключи задавайте через переменные окружения (для моста — через имя
