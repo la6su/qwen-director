@@ -144,6 +144,19 @@ ALTER ... OWNER TO):
     нужно выдать явно перед шагом 3:
     `grant create on schema public to qd_gate_owner;`.
 
+Права при передаче OWNER (учитывать обязательно): `ALTER ... OWNER TO`
+не переносит ACL-гранты (явные гранты другим ролям остаются как были) и
+НЕ даёт новому владельцу прав на саму схему: владение объектами внутри
+схемы не влечёт USAGE/CREATE на схему. Для gate это критично:
+DEFINER-функции миграции 031 выполняют запросы к `public.*`-объектам от
+имени владельца, поэтому новому `qd_gate_owner` нужен USAGE на схему
+`public` — иначе каждая вставка под гейтом падает 42501 «permission
+denied for schema public» (проверено на изолированной PostgreSQL 18.6:
+владелец DEFINER-функции, владеющий таблицей в схеме, без USAGE на
+схему получает 42501). Полагаться на дефолтный USAGE PUBLIC нельзя: в
+закрытых/закалённых конфигурациях USAGE у PUBLIC отзывается. USAGE
+выдаётся владельцу явно на шаге 4 — даже когда USAGE у PUBLIC отозван.
+
 ### 1. Проверка текущего состояния (только чтение)
 
 ```sql
@@ -214,9 +227,23 @@ alter function public.director_intake_gate_check() owner to qd_gate_owner;
 OID и не затрагиваются; тела функций не меняются (хэши prosrc для
 аттестации остаются валидными).
 
+Внимание: сама передача владения не создаёт у `qd_gate_owner` USAGE на
+схему — без явного гранта шага 4 DEFINER-функции гейта падают с 42501
+на каждой вставке: владельцу недостаточно владения таблицами/функциями,
+USAGE на схему `public` требуется (проверено на PostgreSQL 18.6).
+
 ### 4. Гранты (матрица наименьших привилегий)
 
 ```sql
+-- gate owner: только USAGE на схему public (не CREATE): DEFINER-функции
+-- 031 выполняются от имени владельца и квалифицируют объекты как
+-- public.*; владение таблицами/функциями прав на схему не даёт.
+-- Выдаётся явно ВСЕГДА, даже когда USAGE у PUBLIC отозван: полагаться
+-- на дефолтный USAGE PUBLIC нельзя — проверено на PostgreSQL 18.6:
+-- владелец DEFINER-функции, владеющий таблицей в схеме, без USAGE на
+-- схему получает 42501 на каждой вставке.
+grant usage on schema public to qd_gate_owner;
+
 -- runtime: рабочие таблицы API; НОЛЬ прав на gate-объекты и schema_migrations
 grant usage on schema public to qd_runtime;
 grant select, insert, update on table
@@ -246,6 +273,13 @@ grant select on table jobs, attempts to qd_operator;
 - запросы шага 1: `prosecdef=t`, `proconfig` ровно
   `{search_path=pg_catalog, pg_temp}`, владелец — `qd_gate_owner`;
   владельцы четырёх gate-таблиц — `qd_gate_owner`;
+- у роли-владельца есть USAGE на схему public (явный грант шага 4):
+  `select has_schema_privilege('qd_gate_owner', 'public', 'USAGE');` —
+  `t`; без этого USAGE DEFINER-функции гейта падают с 42501 на вставках
+  (проверено на PostgreSQL 18.6); регрессия закрытой схемы (PUBLIC
+  USAGE отозван; отдельные новые `*_test` БД в тестовом контейнере,
+  настоящие `smoke:receipt-drain` и `smoke:gate-role-separation`):
+  `npm run smoke:gate-owner-schema-usage`;
 - нулевые права рантайма на gate-объекты, например:
   `select has_table_privilege('qd_runtime', 'public.director_claim_gate',
   'SELECT');` — `f`;

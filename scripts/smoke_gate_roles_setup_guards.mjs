@@ -14,10 +14,17 @@
 //   G6. (нужна подготовленная фикстура *_test) ГОТОВЫЕ роли не изменяются:
 //       повторный запуск setup с другими паролями не трогает ни пароли,
 //       ни флаги готовых ролей (пароль задаётся только при создании).
+//       Пароль ЯВНО проверяется только когда админ — SUPERUSER
+//       (pg_authid.rolpassword недоступен не-суперпользователю); иначе G6
+//       явно SKIP-ится: «молчаливый PASS» без проверки паролей недопустим.
 //
 // G6 запускается только при полностью заданных DB-переменных (те же имена,
-// что у gate-roles-setup.mjs); без них — SKIP. Пароли гарда синтетические
-// и не логируются; URL/пароли целевой БД в вывод не печатаются.
+// что у gate-roles-setup.mjs) и SUPERUSER-админе; иначе — явный SKIP.
+// Пароли гарда синтетические и не логируются; URL/пароли целевой БД в
+// вывод не печатаются.
+//
+// SUMMARY: SKIP НЕ считается PASS (в отчёте разделены passed и skipped;
+// exit 1 — только при явных FAIL).
 //
 // Запуск:
 //   node scripts/smoke_gate_roles_setup_guards.mjs
@@ -39,8 +46,9 @@ function record(label, ok, detail = '') {
   results.push({ label, ok });
   console.log(`${ok ? 'PASS' : 'FAIL'} [${label}]${detail ? ` ${detail}` : ''}`);
 }
+// SKIP не считается PASS: отдельный статус, SUMMARY разделёт passed/skipped.
 function skip(label, detail = '') {
-  results.push({ label, ok: true });
+  results.push({ label, ok: null, skipped: true });
   console.log(`SKIP [${label}]${detail ? ` ${detail}` : ''}`);
 }
 
@@ -147,72 +155,76 @@ function baseEnv(adminUrl, dbName = 'qdrguard_test') {
     const client = new pg.Client({ connectionString: adminUrl });
     try {
       await client.connect();
-      // Фикстура должна быть подготовлена (миграции + первый прогон setup).
-      const existing = await client.query(
-        'select rolname from pg_roles where rolname = any($1::text[])',
-        [[runtimeRole, operatorRole]],
-      );
-      if (existing.rowCount !== 2) {
-        record('G6-existing-users-unchanged', false,
-          'фикстура не подготовлена: роли runtime/operator должны существовать (миграции + gate-roles-setup)');
+      // G6 явно проверяет пароль только при SUPERUSER: pg_authid.rolpassword
+      // недоступен не-суперпользователю, и без него проверка паролей
+      // невыполнима — в этом случае явный SKIP (не «молчаливый PASS»).
+      const isSuper = (await client.query(
+        'select rolsuper from pg_roles where rolname = current_user',
+      )).rows[0].rolsuper;
+      if (!isSuper) {
+        skip('G6-existing-users-unchanged',
+          'админ не SUPERUSER: pg_authid.rolpassword недоступен — проверка паролей невыполнима (явный SKIP)');
       } else {
-        const attrQuery = `select rolname,
-                 rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
-                 rolreplication, rolbypassrls, rolvaliduntil::text,
-                 rolconfig::text
-               from pg_roles where rolname = any($1::text[]) order by rolname`;
-        const before = (await client.query(attrQuery, [[runtimeRole, operatorRole]])).rows;
-        // Пароли читаются только суперпользователем; без доступа сравниваем
-        // остальные атрибуты (парольная часть — в примечании).
-        let passwordsBefore = null;
-        try {
-          passwordsBefore = (await client.query(
+        // Фикстура должна быть подготовлена (миграции + первый прогон setup).
+        const existing = await client.query(
+          'select rolname from pg_roles where rolname = any($1::text[])',
+          [[runtimeRole, operatorRole]],
+        );
+        if (existing.rowCount !== 2) {
+          record('G6-existing-users-unchanged', false,
+            'фикстура не подготовлена: роли runtime/operator должны существовать (миграции + gate-roles-setup)');
+        } else {
+          const attrQuery = `select rolname,
+                   rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                   rolreplication, rolbypassrls, rolvaliduntil::text,
+                   rolconfig::text
+                 from pg_roles where rolname = any($1::text[]) order by rolname`;
+          const before = (await client.query(attrQuery, [[runtimeRole, operatorRole]])).rows;
+          // SUPERUSER гарантирован: хэши паролей читаются ЯВНО (без fallback
+          // «парольная часть пропущена» — не-суперпользователь отсеялся выше).
+          const passwordsBefore = (await client.query(
             "select rolname, md5(coalesce(rolpassword, '')) as pw from pg_authid where rolname = any($1::text[]) order by rolname",
             [[runtimeRole, operatorRole]],
           )).rows;
-        } catch {
-          passwordsBefore = null; // нет доступа к pg_authid.rolpassword
-        }
-        await client.end().catch(() => {});
+          await client.end().catch(() => {});
 
-        // Повторный запуск setup с ДРУГИМИ синтетическими паролями.
-        const res = runSetup({
-          ...baseEnv(adminUrl, dbName),
-          ...(ownerRole ? { QWEN_GATE_OWNER_ROLE: ownerRole } : {}),
-          QWEN_GATE_RUNTIME_ROLE: runtimeRole,
-          QWEN_GATE_OPERATOR_ROLE: operatorRole,
-          QWEN_GATE_RUNTIME_ROLE_PASSWORD: 'guard-pw-synthetic-a',
-          QWEN_GATE_OPERATOR_ROLE_PASSWORD: 'guard-pw-synthetic-b',
-        });
-        const setupOk = res.status === 0;
-        const rolesUntouched = setupOk
-          && res.stdout.includes('role-exists:runtime')
-          && res.stdout.includes('role-exists:operator')
-          && !res.stdout.includes('role-created:');
-        let attrsOk = false;
-        let pwOk = true;
-        if (setupOk) {
-          const client2 = new pg.Client({ connectionString: adminUrl });
-          await client2.connect();
-          const after = (await client2.query(attrQuery, [[runtimeRole, operatorRole]])).rows;
-          attrsOk = JSON.stringify(after) === JSON.stringify(before);
-          if (passwordsBefore !== null) {
+          // Повторный запуск setup с ДРУГИМИ синтетическими паролями.
+          const res = runSetup({
+            ...baseEnv(adminUrl, dbName),
+            ...(ownerRole ? { QWEN_GATE_OWNER_ROLE: ownerRole } : {}),
+            QWEN_GATE_RUNTIME_ROLE: runtimeRole,
+            QWEN_GATE_OPERATOR_ROLE: operatorRole,
+            QWEN_GATE_RUNTIME_ROLE_PASSWORD: 'guard-pw-synthetic-a',
+            QWEN_GATE_OPERATOR_ROLE_PASSWORD: 'guard-pw-synthetic-b',
+          });
+          const setupOk = res.status === 0;
+          const rolesUntouched = setupOk
+            && res.stdout.includes('role-exists:runtime')
+            && res.stdout.includes('role-exists:operator')
+            && !res.stdout.includes('role-created:');
+          let attrsOk = false;
+          let pwOk = true;
+          if (setupOk) {
+            const client2 = new pg.Client({ connectionString: adminUrl });
+            await client2.connect();
+            const after = (await client2.query(attrQuery, [[runtimeRole, operatorRole]])).rows;
+            attrsOk = JSON.stringify(after) === JSON.stringify(before);
+            // SUPERUSER гарантирован: хэши паролей сравниваются явно.
             const pwAfter = (await client2.query(
               "select rolname, md5(coalesce(rolpassword, '')) as pw from pg_authid where rolname = any($1::text[]) order by rolname",
               [[runtimeRole, operatorRole]],
             )).rows;
             pwOk = JSON.stringify(pwAfter) === JSON.stringify(passwordsBefore);
+            await client2.end().catch(() => {});
           }
-          await client2.end().catch(() => {});
+          const detailParts = [];
+          if (!rolesUntouched) detailParts.push('setup не отчитался role-exists или создал роли');
+          if (!attrsOk) detailParts.push('атрибуты готовых ролей изменились');
+          if (!pwOk) detailParts.push('хэши паролей готовых ролей изменились');
+          record('G6-existing-users-unchanged',
+            setupOk && rolesUntouched && attrsOk && pwOk,
+            detailParts.length ? detailParts.join('; ') : 'пароли/флаги готовых ролей не изменились (проверено явно при SUPERUSER)');
         }
-        const detailParts = [];
-        if (!rolesUntouched) detailParts.push('setup не отчитался role-exists или создал роли');
-        if (!attrsOk) detailParts.push('атрибуты готовых ролей изменились');
-        if (passwordsBefore !== null && !pwOk) detailParts.push('хэши паролей готовых ролей изменились');
-        if (passwordsBefore === null) detailParts.push('парольная часть пропущена (нет доступа к pg_authid.rolpassword)');
-        record('G6-existing-users-unchanged',
-          setupOk && rolesUntouched && attrsOk && pwOk,
-          detailParts.length ? detailParts.join('; ') : 'пароли/флаги готовых ролей не изменились');
       }
     } catch (err) {
       record('G6-existing-users-unchanged', false, `ошибка проверки: ${err?.code ?? err?.message ?? 'неизвестно'}`);
@@ -222,8 +234,13 @@ function baseEnv(adminUrl, dbName = 'qdrguard_test') {
   }
 }
 
-const failed = results.filter((r) => !r.ok);
-console.log(`\nSUMMARY: ${results.length - failed.length}/${results.length} guards passed`);
+// SUMMARY: SKIP НЕ считается PASS — passed/skipped разделены; exit 1
+// только при явных FAIL.
+const failed = results.filter((r) => r.ok === false);
+const skipped = results.filter((r) => r.skipped === true);
+const passed = results.filter((r) => r.ok === true);
+console.log(`\nSUMMARY: ${passed.length}/${results.length} guards passed`
+  + (skipped.length ? `, ${skipped.length} skipped (не считаются PASS): ${skipped.map((s) => s.label).join(', ')}` : ''));
 if (failed.length) {
   console.error(`FAILED_GUARDS: ${failed.map((f) => f.label).join('; ')}`);
   console.log('EXIT_CODE=1');

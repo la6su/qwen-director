@@ -19,12 +19,24 @@
  *   имён ролей развёртывания и не передаёт владение. Этот скрипт:
  *   1. создаёт/проверяет NOLOGIN-владельца gate-объектов (имя из env);
  *   2. передаёт ему владение 4 gate-таблицами и 2 функциями;
- *   3. создаёт/проверяет login-роли runtime/operator (имена из env);
- *   4. выдаёт детерминированные гранты по матрице аттестации
+ *   3. выдаёт владельцу ТОЛЬКО USAGE на schema public (владение
+ *      таблицами/функциями не даёт прав на схему; проверено на
+ *      изолированной PostgreSQL 18.6: владелец DEFINER-функции без
+ *      USAGE на схему получает 42501 на каждой вставке; дефолтный
+ *      USAGE PUBLIC не используется как источник — в закрытых
+ *      конфигурациях он отзывается);
+ *   4. создаёт/проверяет login-роли runtime/operator (имена из env);
+ *   5. выдаёт детерминированные гранты по матрице аттестации
  *      apps/api/src/gate-security-{objects,roles}.ts;
- *   5. проверяет итог SQL-запросами.
+ *   6. проверяет итог SQL-запросами.
  *
  * Матрица грантов (полная версия — docs/operations.md):
+ *   owner    — ТОЛЬКО USAGE на schema public (DEFINER-функции 031
+ *              выполняются от имени владельца и квалифицируют объекты
+ *              как public.*); CREATE владельцу НЕ выдаётся — смену
+ *              владельца в фикстуре выполняет админ-суперпользователь;
+ *              USAGE выдаётся явно, дефолтный USAGE PUBLIC не
+ *              используется как источник;
  *   runtime  — рабочие таблицы API (SELECT/INSERT/UPDATE), НОЛЬ прав на
  *              gate-таблицы, журналы и schema_migrations;
  *   operator — SELECT на gate-таблицы + UPDATE(paused) точечно,
@@ -63,7 +75,8 @@
  *     роли, его смена — отдельная явная операция, docs/operations.md);
  *     существующая роль с опасными флагами — fail-closed без изменения;
  *     гранты пересоставляются детерминированно (REVOKE ALL → GRANT) для
- *     ДВУХ фикстурных ролей;
+ *     ДВУХ фикстурных ролей; USAGE-грант владельца идемпотентен и
+ *     аддитивен (повторный GRANT USAGE безопасен);
  *   * все соединения — только с loopback-хоста (ADMIN_URL валидируется до
  *     подключения; гард согласован с scripts/lib/test-database.mjs);
  *   * требует применения миграций (в том числе 031): без них падает
@@ -212,6 +225,19 @@ try {
   }
   record(true, 'ownership-transferred', '(4 таблицы + 2 функции)');
 
+  // ── 2b. USAGE на schema public для владельца (только USAGE, не CREATE) ────
+  //    DEFINER-функции 031 выполняются от имени владельца и квалифицируют
+  //    объекты как public.*; владение таблицами/функциями не даёт прав на
+  //    схему. Проверено на изолированной PostgreSQL 18.6: владелец
+  //    DEFINER-функции без USAGE на схему получает 42501 на каждой
+  //    вставке. Дефолтный USAGE PUBLIC источником НЕ является — в
+  //    закрытых/закалённых конфигурациях он отзывается (регрессия:
+  //    scripts/smoke_gate_owner_schema_usage.mjs). CREATE владельцу не
+  //    выдаётся: смену владельца в этом фикстуре выполняет
+  //    администратор-суперпользователь.
+  await client.query(`grant usage on schema public to ${pg.escapeIdentifier(OWNER_ROLE)}`);
+  record(true, 'owner-schema-usage-granted', '(только USAGE, без CREATE)');
+
   // ── 3. Login-роли runtime/operator ─────────────────────────────────────────
   //    ГОТОВЫЕ роли не изменяются вовсе (включая пароль): пароль задаётся
   //    только при создании роли, его смена — отдельная явная операция
@@ -352,6 +378,18 @@ try {
       && op.journal_select === 'true' && op.journal_insert === 'true'
       && op.journal_update === 'false' && op.jobs_insert === 'false', 'operator-contract-privileges');
   }
+  // 7.4 USAGE владельца на схему public: без него DEFINER-функции 031
+  //     получают 42501 на каждой вставке (проверено на PostgreSQL 18.6).
+  //     CREATE владельцу не выдавался — проверяем, что не появился.
+  {
+    const row = await client.query(
+      `select has_schema_privilege($1, 'public', 'USAGE')::text as usage_priv,
+              has_schema_privilege($1, 'public', 'CREATE')::text as create_priv`,
+      [OWNER_ROLE],
+    ).then((r) => r.rows[0]);
+    record(row.usage_priv === 'true' && row.create_priv === 'false',
+      'owner-schema-usage-verified', '(USAGE=true, CREATE=false)');
+  }
 } catch (err) {
   record(false, 'post-verification', 'ошибка проверок');
 } finally {
@@ -366,4 +404,5 @@ if (failed.length) {
 }
 console.log('NOTE: тестовая настройка применена (изолированная *_test БД).');
 console.log('NOTE: миграция 031 не выдавала рантайму прав на gate-объекты и не создавала кластерных ролей.');
+console.log('NOTE: владельцу gate-объектов выдан только USAGE на schema public (без CREATE).');
 console.log('EXIT_CODE=0');
