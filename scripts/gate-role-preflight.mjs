@@ -24,7 +24,8 @@
  *
  * OUTPUT:
  * - Safe numbers/booleans only (no URLs, hostnames, usernames, DB names, secrets)
- * - Exit code 0 = checks completed, exit code 1 = error
+ * - Exit code 0 = checks completed (INFORMATIONAL — not a readiness
+ *   verdict; the output requires manual review), exit code 1 = error
  * - Error messages contain only whitelisted codes, never raw exception details
  *
  * LIMITATIONS:
@@ -314,7 +315,9 @@ async function runPreflightChecks() {
     console.log(`Owner CREATE: ${results.ownerCreateStatus ? 'HAS' : 'LACKS'} (informational)`);
     
     console.log('\n[gate-role-preflight] NOTE: This is informational only. Does NOT prove production readiness.');
-    console.log('[gate-role-preflight] Full audit required before applying role hardening.');
+    console.log('[gate-role-preflight] NOTE: Full audit required before applying role hardening.');
+    console.log('[gate-role-preflight] NOTE: Exit code 0 means checks completed, NOT readiness — review the output manually.');
+    console.log('[gate-role-preflight] NOTE: Fail-closed enforcement is provided by the API gate attestation, not by this script.');
     
   } catch (err) {
     // Only log whitelisted error codes, never raw exception details
