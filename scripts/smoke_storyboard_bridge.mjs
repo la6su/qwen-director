@@ -12,7 +12,10 @@
  * защиту утверждённой доски от анализа, операции/отмену, probe/analyze без
  * сервера модели (понятный 502), save-plan/версии, экспорт, отказы формата,
  * traversal-идентификаторы и отсутствие settings/путей/секретов в ответах.
- * Без БД, облака, LLM, GPU и ComfyUI; данные — во временном каталоге.
+ * По умолчанию работает БЕЗ БД: QWEN_STORAGE=memory, DATABASE_URL удалён до
+ * импорта, каталог проектов — подстановка методов прототипа
+ * InMemoryAttemptRepository (те же app.inject и реальная авторизация).
+ * Без облака, LLM, GPU и ComfyUI; данные — во временном каталоге.
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -48,6 +51,33 @@ process.env.QWEN_STORYBOARD_URL = `http://127.0.0.1:${deadPort}/v1`;
 process.env.QWEN_STORYBOARD_MODEL = 'smoke-model';
 process.env.QWEN_STORYBOARD_MAX_IMAGE_BYTES = '4096';
 process.env.QWEN_LOG_LEVEL = 'error';
+
+// ГАРАНТИРОВАННО память: дым по умолчанию не требует PostgreSQL; DATABASE_URL
+// убираем из окружения процесса ДО импорта приложения (фабрика хранилища).
+process.env.QWEN_STORAGE = 'memory';
+delete process.env.DATABASE_URL;
+
+// Подставной каталог проектов: у InMemoryAttemptRepository нет методов
+// проектов. Подменяем ТОЛЬКО методы прототипа ДО импорта приложения — тогда
+// работают те же инъекции Fastify (app.inject) и реальная Bearer-авторизация;
+// исходники приложения не меняются.
+const { randomUUID } = await import('node:crypto');
+const { InMemoryAttemptRepository } = await import('../apps/api/src/repository.ts');
+const smokeProjects = new Map();
+InMemoryAttemptRepository.prototype.createProject = async function createProject(name) {
+  const trimmed = String(name ?? '').trim();
+  if (!trimmed) throw new Error('INVALID_PROJECT_NAME');
+  const project = { id: randomUUID(), name: trimmed, created_at: new Date().toISOString() };
+  smokeProjects.set(project.id, project);
+  return structuredClone(project);
+};
+InMemoryAttemptRepository.prototype.getProject = async function getProject(projectId) {
+  const project = smokeProjects.get(String(projectId));
+  return project ? structuredClone(project) : null;
+};
+InMemoryAttemptRepository.prototype.listProjects = async function listProjects() {
+  return [...smokeProjects.values()].map((project) => structuredClone(project));
+};
 
 const { app } = await import('../apps/api/src/index.ts');
 const { loadStoryboardConfig, validateLoopbackBaseUrl, STORYBOARD_MAX_PIXELS } = await import('../apps/api/src/storyboard-config.ts');

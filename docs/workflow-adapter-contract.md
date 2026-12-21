@@ -13,6 +13,39 @@
   по зафиксированному порядку узлов `imageNodeIds`.
 - Промпт подставляется из задания, статичный промпт графа его не заменяет.
 
+## Построение графа раскадровки (storyboard-graph)
+
+Задачи раскадровки (`plan.storyboard` с шестью секциями H3) не проходят
+через workbench-каталог: граф строится динамически и проверяется тем же
+штатным H3-контуром.
+
+- Экспорт `@qwendirector/workflow-adapters/storyboard-graph` — чистые
+  контракты: секции промпта в фиксированном порядке, нормализация
+  маркеров `[Shot N: тайминг]`, сетка длин `5 + 17n` при 24 fps,
+  проверка ссылок плана (`1..9` референсов, теги `<Picture N>` строго
+  в пределах, без незвязанных `<Audio/Video N>`).
+- Экспорт `@qwendirector/workflow-adapters/storyboard-graph-build` —
+  `buildStoryboardH3Ref2AVGraph`: граф строится под число референсов
+  и длительность (порядок `ref_image_N` = ординалы `<Picture N>`,
+  Steppe ×2 по умолчанию); результат прогоняется через
+  `createH3WorkflowProfile` — общий контур H3 не обходится.
+- `previous_shot`: хвост предыдущего клипа ведётся через ноды
+  `MiniMaxH3MotionContext`/`MiniMaxH3MotionContextTrim` (единственный
+  `LoadVideo` 40, пустые `ref_videos`-слоты H3-узла). Проводка проверяется
+  каноническим `validateStoryboardMotionContextWiring` и узкой копией
+  в h3-profile; любое расхождение — общий валидатор слотов работает как
+  раньше, общие профили не ослабляются.
+- Video-референс (предыдущий тейк) подаётся просто: воркер скачивает
+  байты тейка из хранилища Director и загружает их в каталог входных
+  файлов ComfyUI под именем своей попытки; `injectH3Inputs` подставляет
+  имя файла в `LoadVideo`. Исполнение на GPU дополнительно требует
+  расширения движения на хосте ComfyUI (`QWEN_MOTION_CONTEXT_ROOT`)
+  и `QWEN_STORYBOARD_MOTION=1` в API.
+- API-сторона: `validateStoryboardJobPrompt` (apps/api/src/pg-jobs.ts)
+  узко проверяет storyboard-поле задачи (формат boardId/shotKey/basis,
+  секции, длина `5+17n`, холст кратен 32, запрет workbenchKind);
+  общие валидаторы промптов и графов не затрагиваются.
+
 ## Жизненный цикл попытки
 
 1. Claim выдаёт задачу с fencing-токеном, worker держит lease heartbeat.

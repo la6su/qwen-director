@@ -23,6 +23,43 @@ export function deriveModelStack(graph: ComfyApiWorkflow) {
   })).sort((a, b) => a.role.localeCompare(b.role) || a.nodeClass.localeCompare(b.nodeClass) || a.name.localeCompare(b.name));
 }
 
+/**
+ * Узкая локальная копия валидатора проводки previous_shot (канонический
+ * экспортируется из storyboard-graph-build; импорт его сюда цикличен — build
+ * импортирует h3-profile). Проверка СТРОГАЯ: вся цепочка MotionContext,
+ * единственный LoadVideo 40 и пустые ref_videos-слоты H3-узла. Любое
+ * расхождение — это не цепочка раскадровки, и тогда действуют общие
+ * проверки слотов как раньше; общие профили не ослабляются.
+ */
+function storyboardMotionChainOk(graph: ComfyApiWorkflow, h3NodeId: string, videoNodeIds: string[]): boolean {
+  if (videoNodeIds.length !== 1 || videoNodeIds[0] !== '40') return false;
+  if (graph['40']?.class_type !== 'LoadVideo') return false;
+  if (Object.keys(graph).filter((id) => graph[id]?.class_type === 'LoadVideo').length !== 1) return false;
+  if (graph['41']?.class_type !== 'GetVideoComponents' || graph['43']?.class_type !== 'MiniMaxH3MotionContext' || graph['44']?.class_type !== 'MiniMaxH3MotionContextTrim') return false;
+  const h3Inputs = graph[h3NodeId]?.inputs ?? {};
+  if (Object.keys(h3Inputs).some((name) => /^ref_videos?\./.test(name))) return false;
+  const steppe = graph['50']?.class_type === 'LTXVSeparateAVLatent';
+  const link = (nodeId: string, field: string): string | null => {
+    const value = graph[nodeId]?.inputs?.[field];
+    return Array.isArray(value) && typeof value[0] === 'string' ? value[0] : null;
+  };
+  if (link('41', 'video') !== '40') return false;
+  if (link('43', 'conditioning') !== h3NodeId || link('43', 'latent') !== h3NodeId) return false;
+  if (link('43', 'context_audio') !== '41') return false;
+  const frames = link('43', 'context_frames');
+  if (graph['42']) {
+    if (frames !== '42' || link('42', 'image') !== '41') return false;
+  } else if (frames !== '41') return false;
+  if (link('33', 'conditioning') !== '43') return false;
+  if (link('34', 'latent_image') !== h3NodeId) return false;
+  if (link('44', 'images') !== '60' || link('44', 'audio') !== '61') return false;
+  if (link('44', 'trim_frames') !== '43' || link('44', 'geiru_drop') !== '43') return false;
+  if (steppe && link('50', 'av_latent') !== '34') return false;
+  if (link('60', 'samples') !== (steppe ? '52' : '34')) return false;
+  if (link('70', 'images') !== '44' || link('70', 'audio') !== '44') return false;
+  return true;
+}
+
 function validateReferenceBindings(graph: ComfyApiWorkflow, bindings: H3ReferenceBinding, boundary: ReturnType<typeof validateH3Workflow>): void {
   const valid = (ids: string[], classes: string[]) => ids.every((id) => classes.includes(graph[id]?.class_type ?? '')) && new Set(ids).size === ids.length;
   if (!valid(bindings.imageNodeIds ?? [], ['LoadImage'])) throw new Error('H3_WORKFLOW_REFERENCE_BINDING_INVALID:image');
@@ -37,7 +74,12 @@ function validateReferenceBindings(graph: ComfyApiWorkflow, bindings: H3Referenc
   }
   validateH3ReferenceSlotBindings(graph, boundary.h3NodeId, 'image', bindings.imageNodeIds ?? [], ['LoadImage']);
   validateH3ReferenceSlotBindings(graph, boundary.h3NodeId, 'audio', bindings.audioNodeIds ?? [], ['LoadAudio', 'VHS_LoadAudio']);
-  validateH3ReferenceSlotBindings(graph, boundary.h3NodeId, 'video', bindings.videoNodeIds ?? [], ['LoadVideo', 'VHS_LoadVideo', 'VHS_LoadVideoPath']);
+  // Узкий случай раскадровки previous_shot: LoadVideo 40 идёт в H3 не через
+  // ref_videos-слот, а через строго проверенную цепочку MotionContext.
+  const videoIds = bindings.videoNodeIds ?? [];
+  if (!storyboardMotionChainOk(graph, boundary.h3NodeId, videoIds)) {
+    validateH3ReferenceSlotBindings(graph, boundary.h3NodeId, 'video', videoIds, ['LoadVideo', 'VHS_LoadVideo', 'VHS_LoadVideoPath']);
+  }
   if (Object.entries(graph[boundary.h3NodeId]?.inputs ?? {}).some(([name, value]) => /^ref_video_audios\.ref_video_audio_\d+$/.test(name) && Array.isArray(value))) throw new Error('H3_WORKFLOW_VIDEO_AUDIO_BINDING_UNSUPPORTED');
 }
 

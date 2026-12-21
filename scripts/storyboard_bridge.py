@@ -147,6 +147,7 @@ def sanitize_project(project, store, with_basis=False):
     shots = []
     for shot in out.get('shots', []):
         runs = []
+        selected_take_id = shot.get('selected_take_id')
         for run in shot.get('runs', []):
             runs.append({
                 'runId': run.get('id'),
@@ -155,8 +156,34 @@ def sanitize_project(project, store, with_basis=False):
                 'createdAt': run.get('created_at'),
                 'completed': run.get('status') == 'completed',
                 'hasOutput': bool(run.get('output')),
+                # размеры и признак текущего тейка нужны
+                # проводке previous_shot; пути/секреты не раскрываются.
+                'width': run.get('width'),
+                'height': run.get('height'),
+                'selected': bool(selected_take_id) and run.get('id') == selected_take_id,
             })
         shot['runs'] = runs
+        # previous_shot: наружу — только opaque assetVersionId
+        # и durationS текущего тейка (current:true), и лишь когда
+        # store.current_take существует, его output-файл реально есть, а basis
+        # тейка совпадает с текущим (внутри current_take). Пути, хеши и
+        # прочее не раскрываются.
+        try:
+            take = store.current_take(project['id'], shot['id'])
+        except Exception:
+            take = None
+        if isinstance(take, dict):
+            output = take.get('output')
+            if isinstance(output, str) and Path(output).is_file():
+                provenance = take.get('provenance')
+                provenance = provenance if isinstance(provenance, dict) else {}
+                asset_version_id = provenance.get('assetVersionId')
+                duration_s = provenance.get('durationS')
+                shot['currentTake'] = {
+                    'assetVersionId': asset_version_id if isinstance(asset_version_id, str) and asset_version_id else None,
+                    'durationS': duration_s if isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) else None,
+                    'current': True,
+                }
         shots.append(shot)
     out['shots'] = shots
     operation = out.get('operation')
@@ -742,8 +769,12 @@ def cmd_read_asset(params):
     store = _mods['store']
     check_board_id(params.get('boardId'))
     asset_id = params.get('assetId')
-    if not isinstance(asset_id, str) or not re.fullmatch(r'[0-9a-f]{32}', asset_id):
-        fail('SB_INVALID', 'assetId must be a 32-character hex UUID.')
+    # Единственное специальное имя — «source»: исходное изображение доски.
+    # Upstream StoryboardStore.asset_path уже разрешает его внутри хранилища
+    # (запись project['source']); любая другая валидация идентификаторов не
+    # ослабляется: всё остальное — строго 32-символьный hex.
+    if not isinstance(asset_id, str) or (asset_id != 'source' and not re.fullmatch(r'[0-9a-f]{32}', asset_id)):
+        fail('SB_INVALID', 'assetId must be a 32-character hex UUID or the literal name "source".')
     try:
         path = store.asset_path(params['boardId'], asset_id)
     except ValueError as error:
@@ -901,6 +932,93 @@ def cmd_assemble(params):
             'sizeBytes': output.stat().st_size, 'inputs': provenance['inputs']}
 
 
+def cmd_import_take(params):
+    """обратный путь: готовый ролик → настоящий current_take.
+
+    Байты приходят из staging-каталога данных (сервер уже сверил CAS-хеш и
+    провёл локальный ffprobe). Мост — единственная сторона, пишущая в каталог
+    доски: файл переносится в runs/<runId>/clip.mp4, регистрируется завершённый
+    тейк с basis upstream, sha256 и provenance; selected_take_id обновляется.
+    Дедупликация: повтор того же файла переиспользуется, только если basis
+    совпал с текущим и тейк остаётся текущим выбором; иначе — новый текущий.
+    """
+    store = _mods['store']
+    check_board_id(params.get('boardId'))
+    check_shot_key(params.get('shotId'))
+    source = params.get('sourceFile')
+    if not isinstance(source, str) or not contained(source, _mods['data'] / 'input'):
+        fail('SB_INVALID', 'sourceFile must be inside the storyboard input staging directory.')
+    sha = params.get('sha256')
+    if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
+        fail('SB_INVALID', 'sha256 must be a 64-character lowercase hex.')
+    width = params.get('width')
+    height = params.get('height')
+    if any(type(v) is not int or v < 32 or v > 8192 for v in (width, height)):
+        fail('SB_INVALID', 'Video dimensions must be integers between 32 and 8192.')
+    duration_s = params.get('durationS')
+    if not isinstance(duration_s, (int, float)) or not 0 < duration_s <= 3600:
+        fail('SB_INVALID', 'Video duration must be positive and within one hour.')
+    try:
+        project = store.get(params['boardId'])
+        shot = store.find_shot(project, params['shotId'])
+    except ValueError as error:
+        fail('SB_NOT_FOUND', scrub(error))
+    try:
+        basis = store.render_basis(params['boardId'], params['shotId'])
+    except Exception as error:
+        fail('SB_REJECTED', scrub(error))
+    # Дедупликация: переиспользуем существующий тейк лишь если basis совпал с
+    # текущим И этот тейк — текущий выбор (selected_take_id). После правки
+    # промпта/ссылок или если выбран другой тейк — регистрируем новый текущий.
+    selected_id = shot.get('selected_take_id')
+    for run in shot.get('runs', []):
+        if (run.get('status') == 'completed' and run.get('sha256') == sha
+                and run.get('basis') == basis and run.get('id') == selected_id):
+            return {'shotId': params['shotId'], 'runId': run.get('id'), 'replayed': True,
+                    'width': run.get('width'), 'height': run.get('height')}
+    run_id = uuid.uuid4().hex
+    folder = store.folder(params['boardId']) / 'runs' / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / 'clip.mp4'
+    try:
+        shutil.move(source, str(target))
+    except (OSError, shutil.Error):
+        fail('SB_REJECTED', 'Cannot move the staged video into the board catalog.')
+    if _mods['store_mod'].file_hash(target) != sha:
+        unlinkQuiet(target)
+        fail('SB_REJECTED', 'Video bytes changed during staging; import again.')
+    record = {
+        'id': run_id, 'status': 'completed', 'basis': basis, 'output': str(target),
+        'width': width, 'height': height, 'sha256': sha,
+        'created_at': time.time(), 'completed_at': time.time(),
+        'origin': 'import',
+        'provenance': {
+            'source': 'director-asset-import',
+            'assetVersionId': params.get('assetVersionId'),
+            'projectId': params.get('projectId'),
+            'durationS': duration_s,
+            'hasAudio': bool(params.get('hasAudio')),
+            'importedAt': time.time(),
+        },
+    }
+
+    def apply(current):
+        current_shot = store.find_shot(current, params['shotId'])
+        current_shot.setdefault('runs', []).append(dict(record))
+        current_shot['selected_take_id'] = run_id
+
+    store.mutate(params['boardId'], apply, bump=False)
+    return {'shotId': params['shotId'], 'runId': run_id, 'replayed': False,
+            'width': width, 'height': height, 'basis': basis}
+
+
+def unlinkQuiet(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
 COMMANDS = {
     'ping': cmd_ping,
     'status': cmd_status,
@@ -923,6 +1041,7 @@ COMMANDS = {
     'list_versions': cmd_list_versions,
     'export_plan': cmd_export_plan,
     'assemble': cmd_assemble,
+    'import_take': cmd_import_take,
 }
 
 
