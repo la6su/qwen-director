@@ -11,7 +11,7 @@
  * в production выполняется точной проверяемой процедурой без автоматических
  * REVOKE (docs/operations.md, раздел «Подготовка ролей БД для gate»).
  * Migration 031 не создаёт кластерных ролей и не меняет владельцев — и
- * подготовка ролей, и transfer владения выполняются этим шагом.
+ * подготовка ролей, и передача владения выполняются этим шагом.
  *
  * Назначение:
  *   миграция 031 фиксирует атрибуты gate-функций (SECURITY DEFINER,
@@ -36,7 +36,10 @@
  *                                          (в тестовом контейнере —
  *                                          суперпользователь; для ALTER
  *                                          OWNER/CREATE ROLE нужны
- *                                          соответствующие права);
+ *                                          соответствующие права; хост
+ *                                          ограничен loopback
+ *                                          (127.0.0.1/localhost/[::1]),
+ *                                          query/hash-параметры запрещены);
  *   QWEN_GATE_SETUP_DATABASE             — имя БД, обязано оканчиваться на
  *                                          _test (ограничение тестового
  *                                          фикстура; production — см. выше);
@@ -47,12 +50,22 @@
  *   QWEN_GATE_RUNTIME_ROLE               — имя login-роли рантайма (^[a-z0-9_]+$);
  *   QWEN_GATE_OPERATOR_ROLE              — имя login-роли оператора (^[a-z0-9_]+$);
  *   QWEN_GATE_RUNTIME_ROLE_PASSWORD      — (опционально) пароль роли рантайма;
- *   QWEN_GATE_OPERATOR_ROLE_PASSWORD     — (опционально) пароль роли оператора.
+ *   QWEN_GATE_OPERATOR_ROLE_PASSWORD     — (опционально) пароль роли оператора;
+ *                                          пароль применяется только при
+ *                                          СОЗДАНИИ роли.
+ *
+ * Гарды окружения/хоста проверяются тестом
+ * `npm run smoke:gate-roles-setup-guards`.
  *
  * Поведение:
- *   * идемпотентен: роли создаются только при отсутствии; существующая роль
- *     с опасными флагами — fail-closed без изменения; гранты пересоставляются
- *     детерминированно (REVOKE ALL → GRANT) для ДВУХ фикстурных ролей;
+ *   * идемпотентен: роли создаются только при отсутствии; ГОТОВЫЕ роли не
+ *     изменяются вовсе (включая пароль: пароль задаётся только при создании
+ *     роли, его смена — отдельная явная операция, docs/operations.md);
+ *     существующая роль с опасными флагами — fail-closed без изменения;
+ *     гранты пересоставляются детерминированно (REVOKE ALL → GRANT) для
+ *     ДВУХ фикстурных ролей;
+ *   * все соединения — только с loopback-хоста (ADMIN_URL валидируется до
+ *     подключения; гард согласован с scripts/lib/test-database.mjs);
  *   * требует применения миграций (в том числе 031): без них падает
  *     fail-fast с инструкцией (npm run db:migrate);
  *   * все изменения — в одной транзакции; при ошибке ROLLBACK;
@@ -97,6 +110,14 @@ try {
 } catch {
   fail('ADMIN_URL_INVALID');
 }
+
+// Тестовый фикстур-гард (конвенция scripts/lib/test-database.mjs): все
+// соединения скрипта — только к loopback-хосту. Query/hash-параметры
+// запрещены (скрытая подмена хоста/опций — как в scripts/lib/gate-test-roles.mjs).
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const adminUrlParsed = new URL(ADMIN_URL);
+if (!LOOPBACK_HOSTS.has(adminUrlParsed.hostname)) fail('ADMIN_URL_MUST_BE_LOOPBACK');
+if (adminUrlParsed.search || adminUrlParsed.hash) fail('ADMIN_URL_QUERY_PARAMS_FORBIDDEN');
 
 // Рабочие таблицы API для рантайма (без gate-объектов и schema_migrations).
 // Least privilege по умолчанию; развёртывание может сужать набор, но не
@@ -176,7 +197,7 @@ try {
     }
   }
 
-  // ── 2. Transfer владения: 4 gate-таблицы + 2 функции — единый владелец ────
+  // ── 2. Передача владения: 4 gate-таблицы + 2 функции — единый владелец ────
   //    Индексы таблиц переходят вместе с таблицами; триггеры ссылаются на
   //    функции по OID и не затрагиваются; внешних ключей на gate-таблицы нет.
   for (const t of [...GATE_TABLES, ...JOURNAL_TABLES]) {
@@ -192,13 +213,19 @@ try {
   record(true, 'ownership-transferred', '(4 таблицы + 2 функции)');
 
   // ── 3. Login-роли runtime/operator ─────────────────────────────────────────
+  //    ГОТОВЫЕ роли не изменяются вовсе (включая пароль): пароль задаётся
+  //    только при создании роли, его смена — отдельная явная операция
+  //    (docs/operations.md).
   for (const [roleName, password] of [[RUNTIME_ROLE, RUNTIME_PASSWORD], [OPERATOR_ROLE, OPERATOR_PASSWORD]]) {
+    const label = roleName === RUNTIME_ROLE ? 'runtime' : 'operator';
     const exists = await client.query('select 1 from pg_roles where rolname=$1', [roleName]);
     if (!exists.rowCount) {
+      // PASSWORD принимает только литерал; экранируем, значение не логируем.
+      const pwOption = password ? ` password ${pg.escapeLiteral(password)}` : '';
       await client.query(
-        `create role ${pg.escapeIdentifier(roleName)} with login nosuperuser nocreatedb nocreaterole noreplication nobypassrls`,
+        `create role ${pg.escapeIdentifier(roleName)} with login nosuperuser nocreatedb nocreaterole noreplication nobypassrls${pwOption}`,
       );
-      record(true, `role-created:${roleName === RUNTIME_ROLE ? 'runtime' : 'operator'}`);
+      record(true, `role-created:${label}`, password ? 'пароль задан при создании' : 'без пароля');
     } else {
       // Существующая роль допустима только без опасных флагов (fail-closed).
       const { rows } = await client.query(
@@ -206,15 +233,11 @@ try {
            from pg_roles where rolname=$1`,
         [roleName],
       );
-      if (rows[0].unsafe) fail(`EXISTING_ROLE_UNSAFE:${roleName === RUNTIME_ROLE ? 'runtime' : 'operator'}`);
-      record(true, `role-exists:${roleName === RUNTIME_ROLE ? 'runtime' : 'operator'}`);
-    }
-    if (password) {
-      // PASSWORD принимает только литерал; экранируем, значение не логируем.
-      // Применимо только к фикстурным ролям тестового прогона.
-      await client.query(
-        `alter role ${pg.escapeIdentifier(roleName)} password ${pg.escapeLiteral(password)}`,
-      );
+      if (rows[0].unsafe) fail(`EXISTING_ROLE_UNSAFE:${label}`);
+      record(true, `role-exists:${label}`);
+      if (password) {
+        console.log(`NOTE [role-exists:${label}] пароль готовой роли не изменяется — смена пароля отдельная явная операция`);
+      }
     }
   }
 
